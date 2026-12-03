@@ -1,0 +1,22 @@
+id: druid-console-exposed
+
+info:
+  name: Druid 监控台未授权访问
+  author: lscan
+  severity: medium
+  description: Druid Stat Index 页面可直接访问，泄露 SQL、URI、Session 等运行数据。
+  tags: druid,unauthorized,monitor
+
+rules:
+  r0:
+    request:
+      method: GET
+      path: /druid/index.html
+    expression: response.status == 200 && (response.body.bcontains(b"Druid Stat Index") || response.body.bcontains(b"druid.index"))
+  r1:
+    request:
+      method: GET
+      path: /druid/websession.json
+    expression: response.status == 200 && response.body.bcontains(b"SESSIONID")
+
+expression: r0() || r1()

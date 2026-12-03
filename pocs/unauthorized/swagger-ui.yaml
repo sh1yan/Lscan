@@ -1,0 +1,27 @@
+id: swagger-api-docs-exposed
+
+info:
+  name: Swagger / OpenAPI 文档暴露
+  author: lscan
+  severity: low
+  description: 接口文档可匿名访问，便于进一步梳理攻击面（接口、参数、鉴权方式）。
+  tags: swagger,openapi,disclosure
+
+rules:
+  r0:
+    request:
+      method: GET
+      path: /v3/api-docs
+    expression: response.status == 200 && response.body.bcontains(b'"openapi"') && response.body.bcontains(b'"paths"')
+  r1:
+    request:
+      method: GET
+      path: /v2/api-docs
+    expression: response.status == 200 && response.body.bcontains(b'"swagger"') && response.body.bcontains(b'"paths"')
+  r2:
+    request:
+      method: GET
+      path: /swagger-ui.html
+    expression: response.status == 200 && response.body.bcontains(b"swagger-ui")
+
+expression: r0() || r1() || r2()

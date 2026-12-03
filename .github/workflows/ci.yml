@@ -1,0 +1,103 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  test:
+    name: test (linux, cgo)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: true
+      - name: go vet
+        run: go vet ./...
+      - name: unit + race
+        run: go test -race ./...
+      - name: PoC 语料回归
+        run: go test ./pkg/poc -run TestCompileCorpus -v
+      - name: 指纹库与预筛等价性
+        run: go test ./pkg/webtech -run 'Builtin|Prefilter' -v
+      - name: 端口三态 / 续扫 / 档位
+        run: go test ./internal/netx -run 'States|Resume|Profile' -v
+
+  lint:
+    name: lint (gofmt + staticcheck, 第一方代码)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: true
+      - name: gofmt
+        run: |
+          out=$(gofmt -l $(find . -name '*.go' -not -path './.gocache/*'))
+          if [ -n "$out" ]; then echo "$out"; exit 1; fi
+      - name: go mod tidy 检查
+        run: |
+          go mod tidy
+          git diff --exit-code go.mod go.sum
+      - name: staticcheck（只扫第一方包，vendor 目录单独跟踪）
+        uses: dominikh/staticcheck-action@v1
+        with:
+          version: "2025.1"
+          install-go: false
+          package: ./internal/... ./cmd/... ./pkg/poc ./pkg/expr ./pkg/webtech ./pkg/mmh3 ./pkg/portdb ./pkg/webdict
+
+  cross-build:
+    name: build ${{ matrix.goos }}/${{ matrix.goarch }} (cgo=${{ matrix.cgo }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { goos: linux, goarch: amd64, cgo: 1 }
+          - { goos: linux, goarch: arm64, cgo: 0 }
+          - { goos: darwin, goarch: arm64, cgo: 0 }
+          - { goos: windows, goarch: amd64, cgo: 0 }
+          - { goos: windows, goarch: amd64, cgo: 1 }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: true
+      - name: install mingw (windows + cgo)
+        if: matrix.goos == 'windows' && matrix.cgo == 1
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: build
+        env:
+          CGO_ENABLED: ${{ matrix.cgo }}
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+        run: |
+          cc_flag=""
+          if [ "$GOOS" = "windows" ] && [ "$CGO_ENABLED" = "1" ]; then
+            cc_flag="-cc=x86_64-w64-mingw32-gcc"
+          fi
+          go build -ldflags "-s -w $cc_flag" ./cmd/lscan
+      - name: cgo 产物冒烟（-version / -modules）
+        if: matrix.cgo == 1 && matrix.goos == 'linux'
+        run: |
+          ./lscan -version
+          ./lscan -modules | head -5
+
+  fuzz-smoke:
+    name: fuzz smoke (30s each)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.22"
+          cache: true
+      - run: go test ./pkg/expr -run '^$' -fuzz FuzzEval -fuzztime 30s
+      - run: go test ./pkg/poc -run '^$' -fuzz FuzzParse -fuzztime 30s
+      - run: go test ./internal/target -run '^$' -fuzz FuzzParseHosts -fuzztime 30s
+      - run: go test ./internal/target -run '^$' -fuzz FuzzParsePorts -fuzztime 30s

@@ -1,0 +1,22 @@
+id: nacos-console-exposed
+
+info:
+  name: Nacos 控制台未授权访问
+  author: lscan
+  severity: high
+  description: Nacos 控制台可匿名访问，可能进一步读取配置中心的数据库口令等敏感配置。
+  tags: nacos,unauthorized,config-center
+
+rules:
+  r0:
+    request:
+      method: GET
+      path: /nacos/
+    expression: response.status == 200 && (response.body.bcontains(b"nacos") || response.body.bcontains(b"Nacos")) && response.body.bcontains(b"console")
+  r1:
+    request:
+      method: GET
+      path: /nacos/v1/console/server/state
+    expression: response.status == 200 && response.body.bcontains(b"version") && response.body.bcontains(b"auth_enabled")
+
+expression: r0() || r1()

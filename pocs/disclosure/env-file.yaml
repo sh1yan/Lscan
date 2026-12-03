@@ -1,0 +1,27 @@
+id: dotenv-disclosure
+
+info:
+  name: .env 配置文件泄露
+  author: lscan
+  severity: high
+  description: 站点根目录可访问 .env，可能泄露数据库口令、密钥等敏感配置。
+  tags: disclosure,dotenv,credentials
+
+rules:
+  r0:
+    request:
+      method: GET
+      path: /.env
+    expression: |
+      response.status == 200 &&
+      (response.body.bcontains(b"APP_KEY=") || response.body.bcontains(b"DB_PASSWORD=") || response.body.bcontains(b"DB_HOST=")) &&
+      !response.body.bcontains(b"<html")
+    extractors:
+      - name: keys
+        type: regex
+        part: body
+        regex: '(?m)^([A-Z0-9_]+)='
+        group: 1
+        all: true
+
+expression: r0()

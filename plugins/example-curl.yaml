@@ -1,0 +1,20 @@
+# 外部工具插件示例：把 curl 包装成一个"响应头/状态码"探测插件
+#
+# 把本文件复制到 ./plugins/ 目录即可被 Lscan 自动加载（也可用 -plugdir 指定目录）。
+# 它演示的是最轻的一种接入方式：命令 + 参数模板 + 纯文本输出。
+#
+# 注意：default_info / default_attack 都为 false 时，本插件只会在 -m curl-head 时执行。
+name: curl-head
+description: "示例外部插件：curl 探测状态码与响应体大小"
+kind: discovery
+ports: [80, 443, 8080, 8443]
+default_info: false
+default_attack: false
+timeout: 10
+output: lines
+severity: info
+# {{host}} {{port}} {{target}} {{url}} 会被替换成当前目标
+command:
+  - sh
+  - -c
+  - "curl -sS -m 5 -o /dev/null -w '%{http_code} %{size_download}B' '{{url}}' | sed 's|^|HTTP |'"

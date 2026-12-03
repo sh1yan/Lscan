@@ -1,0 +1,19 @@
+id: memcached-unauthorized
+
+info:
+  name: Memcached 未授权访问
+  author: lscan
+  severity: medium
+  description: Memcached 监听端口无认证，可读取缓存数据并可能被用于反射放大。
+  tags: memcached,unauthorized
+
+rules:
+  r0:
+    request:
+      type: tcp
+      data: "stats\r\n"
+      read-size: 4096
+      read-timeout: 3
+    expression: response.raw.bcontains(b"STAT version") && response.raw.bcontains(b"STAT pid")
+
+expression: r0()

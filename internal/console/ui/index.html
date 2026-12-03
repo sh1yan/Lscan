@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Lscan 控制台</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <link rel="stylesheet" href="/app.css">
+    <script src="/theme.js"></script>
+</head>
+
+<body>
+    <!-- 登录屏：未登录时盖住整个界面 -->
+    <div class="login-screen" id="login-screen" hidden>
+        <form class="login-card" id="login-form" autocomplete="off">
+            <div class="login-brand">
+                <span class="brand-mark">L</span>
+                <div>
+                    <div class="login-title">Lscan</div>
+                    <div class="login-sub">内网快速打点扫描器</div>
+                </div>
+            </div>
+            <p class="login-tip">请输入访问密码。密码在启动 <code>lscan -web</code> 时打印，也可用 <code>-web-pass</code> 固定。</p>
+            <label class="field">
+                <span>访问密码</span>
+                <input type="password" id="login-pass" placeholder="••••••••••••" autocomplete="current-password" required>
+            </label>
+            <button class="btn primary block" type="submit" id="login-btn">登录</button>
+            <div class="login-err" id="login-err" hidden></div>
+        </form>
+    </div>
+
+    <div class="shell" id="shell">
+        <!-- 侧栏：分区导航 -->
+        <aside class="sidebar" id="sidebar">
+            <a class="brand" href="#/overview">
+                <span class="brand-mark">L</span>
+                <span class="brand-text">
+                    <b>Lscan</b>
+                    <small>内网快速打点</small>
+                </span>
+            </a>
+
+            <nav class="nav" id="nav">
+                <div class="nav-label">工作台</div>
+                <a class="nav-item" href="#/overview" data-view="overview">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M3 12h6v9H3zM9 3h6v18H9zM15 8h6v13h-6z" />
+                    </svg>
+                    <span>概览</span>
+                </a>
+                <a class="nav-item" href="#/scan" data-view="scan">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="11" cy="11" r="7" />
+                        <path d="M16.5 16.5 21 21" />
+                    </svg>
+                    <span>新建扫描</span>
+                </a>
+                <a class="nav-item" href="#/tasks" data-view="tasks">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M4 6h16M4 12h16M4 18h16" />
+                        <path d="M7 3v18" />
+                    </svg>
+                    <span>任务列表</span>
+                    <em class="nav-badge" id="badge-running" hidden>0</em>
+                </a>
+                <a class="nav-item" href="#/projects" data-view="projects">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M3 7h6l2 2h10v10H3z" />
+                        <path d="M3 7V5h5l2 2" />
+                    </svg>
+                    <span>项目</span>
+                </a>
+
+                <div class="nav-label">自动化</div>
+                <a class="nav-item" href="#/schedules" data-view="schedules">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="12" cy="13" r="7" />
+                        <path d="M12 10v3.5l2.5 1.5M9 2h6M12 2v3" />
+                    </svg>
+                    <span>计划扫描</span>
+                </a>
+
+                <div class="nav-label">结果</div>
+                <a class="nav-item" href="#/assets" data-view="assets">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <rect x="3" y="4" width="18" height="7" rx="1.5" />
+                        <rect x="3" y="13" width="18" height="7" rx="1.5" />
+                        <path d="M6.5 7.5h.01M6.5 16.5h.01" />
+                    </svg>
+                    <span>资产发现</span>
+                </a>
+                <a class="nav-item" href="#/reports" data-view="reports">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M5 3h9l5 5v13H5z" />
+                        <path d="M14 3v5h5M8 13h8M8 17h5" />
+                    </svg>
+                    <span>命中报告</span>
+                </a>
+                <a class="nav-item" href="#/ledger" data-view="ledger">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M4 4h16v16H4z" />
+                        <path d="M4 9h16M9 9v11" />
+                    </svg>
+                    <span>漏洞台账</span>
+                    <em class="nav-badge" id="badge-pending" hidden>0</em>
+                </a>
+
+                <div class="nav-label">数据</div>
+                <a class="nav-item" href="#/pocs" data-view="pocs">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M4 6c0-1.7 3.6-3 8-3s8 1.3 8 3-3.6 3-8 3-8-1.3-8-3z" />
+                        <path d="M4 6v6c0 1.7 3.6 3 8 3s8-1.3 8-3V6M4 12v6c0 1.7 3.6 3 8 3s8-1.3 8-3v-6" />
+                    </svg>
+                    <span>漏洞库</span>
+                </a>
+
+                <div class="nav-label">其他</div>
+                <a class="nav-item" href="#/settings" data-view="settings">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <circle cx="12" cy="12" r="3" />
+                        <path d="M12 2v3M12 19v3M4.2 4.2l2.1 2.1M17.7 17.7l2.1 2.1M2 12h3M19 12h3M4.2 19.8l2.1-2.1M17.7 6.3l2.1-2.1" />
+                    </svg>
+                    <span>设置</span>
+                </a>
+            </nav>
+
+            <div class="sidebar-foot">
+                <span class="dot" id="conn-dot"></span>
+                <span id="conn-text">连接中…</span>
+            </div>
+        </aside>
+
+        <div class="main">
+            <!-- 顶部条：实例、进度、主题、退出 -->
+            <header class="topbar">
+                <button class="icon-btn" id="toggle-sidebar" title="收起/展开侧栏" aria-label="收起侧栏">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                        <path d="M4 6h16M4 12h16M4 18h16" />
+                    </svg>
+                </button>
+                <div class="crumb" id="crumb">工作台 / 概览</div>
+                <div class="topbar-right">
+                    <span class="chip" id="chip-instance" title="监听地址">—</span>
+                    <span class="chip" id="chip-version" title="版本">v—</span>
+                    <span class="chip progress-chip" id="chip-progress" hidden>
+                        <span class="spinner"></span><span id="chip-progress-text">0 个任务运行中</span>
+                    </span>
+                    <button class="icon-btn" id="toggle-theme" title="切换主题" aria-label="切换主题">
+                        <svg viewBox="0 0 24 24" aria-hidden="true">
+                            <circle cx="12" cy="12" r="4" />
+                            <path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5 19 19M19 5l-1.5 1.5M6.5 17.5 5 19" />
+                        </svg>
+                    </button>
+                    <button class="btn ghost sm" id="logout-btn">退出</button>
+                </div>
+            </header>
+
+            <main class="page" id="page"></main>
+        </div>
+    </div>
+
+    <!-- 详情抽屉 -->
+    <div class="drawer-mask" id="drawer-mask" hidden></div>
+    <aside class="drawer" id="drawer" hidden>
+        <div class="drawer-head">
+            <div class="drawer-title" id="drawer-title">详情</div>
+            <button class="icon-btn" id="drawer-close" aria-label="关闭">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <path d="M6 6l12 12M18 6 6 18" />
+                </svg>
+            </button>
+        </div>
+        <div class="drawer-body" id="drawer-body"></div>
+    </aside>
+
+    <div class="toasts" id="toasts"></div>
+
+    <script src="/app.js"></script>
+</body>
+
+</html>

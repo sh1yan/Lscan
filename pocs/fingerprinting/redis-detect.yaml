@@ -1,0 +1,86 @@
+id: redis-detect
+
+info:
+  name: Redis Service - Detect
+  author: pussycat0x
+  severity: info
+  verified: true
+  description: |-
+    Redis service was detected.
+  tags: network,redis,fingerprint
+  created: 2023/08/07
+
+set:
+  host: request.url.host
+rules:
+  # r0：一次投递 INFO 和 PING，再读整段回包，覆盖常见服务端形态：
+  #   - 无密码 / 已认证：INFO 批量回包里包含 redis_version、# Server、redis_mode；
+  #   - requirepass / ACL：-NOAUTH Authentication required；
+  #   - protected-mode：-DENIED Redis is running in protected mode...；
+  #   - 正在加载数据：-LOADING Redis is loading the dataset in memory；
+  #   - INFO 被 rename-command 禁用：仍可由 PING 的 +PONG 命中。
+  # 采用一次 write 批量命令 + 一次 read，避免多步 read-until 在服务端提前断开时丢证据。
+  r0:
+    request:
+      type: tcp
+      host: "{{host}}"
+      steps:
+        - write:
+            data: "*1\r\n$4\r\ninfo\r\nPING\r\n"
+        - read:
+            read-size: 20480
+            read-timeout: 3
+            read-type: bytes
+            save-as: reply0
+    expression: |
+      reply0.bcontains(b"redis_version") ||
+      reply0.ibcontains(b"# Server") ||
+      reply0.ibcontains(b"redis_mode") ||
+      reply0.bcontains(b"-NOAUTH") ||
+      reply0.bcontains(b"DENIED Redis") ||
+      reply0.bcontains(b"protected mode") ||
+      reply0.bcontains(b"-LOADING") ||
+      reply0.bcontains(b"+PONG\r\n")
+    # 无密码/已认证时 INFO 回包里是明文 `redis_version:7.2.4`、`redis_mode:standalone`。
+    # NOAUTH/protected-mode 等形态提取不到字段，extractor 静默跳过，不影响判定。
+    extractors:
+      - type: regex
+        extractor:
+          ext: '"(?i)redis_version:?(?P<redis>[0-9][0-9.]*)".bsubmatch(reply0)'
+          redis: ext["redis"]
+          ext2: '"(?i)redis_mode:?(?P<redis_mode>[a-z]+)".bsubmatch(reply0)'
+          redis_mode: ext2["redis_mode"]
+          ext3: '"(?im)^os:?(?P<redis_os>[^\\r\\n]+)".bsubmatch(reply0)'
+          redis_os: ext3["redis_os"]
+  # r1：rediss（TLS 端口），同样投递 INFO + PING
+  r1:
+    request:
+      type: ssl
+      host: "{{host}}"
+      steps:
+        - write:
+            data: "*1\r\n$4\r\ninfo\r\nPING\r\n"
+        - read:
+            read-size: 20480
+            read-timeout: 3
+            read-type: bytes
+            save-as: reply1
+    expression: |
+      reply1.bcontains(b"redis_version") ||
+      reply1.ibcontains(b"# Server") ||
+      reply1.ibcontains(b"redis_mode") ||
+      reply1.bcontains(b"-NOAUTH") ||
+      reply1.bcontains(b"DENIED Redis") ||
+      reply1.bcontains(b"protected mode") ||
+      reply1.bcontains(b"-LOADING") ||
+      reply1.bcontains(b"+PONG\r\n")
+    extractors:
+      - type: regex
+        extractor:
+          ext: '"(?i)redis_version:?(?P<redis>[0-9][0-9.]*)".bsubmatch(reply1)'
+          redis: ext["redis"]
+          ext2: '"(?i)redis_mode:?(?P<redis_mode>[a-z]+)".bsubmatch(reply1)'
+          redis_mode: ext2["redis_mode"]
+          ext3: '"(?im)^os:?(?P<redis_os>[^\\r\\n]+)".bsubmatch(reply1)'
+          redis_os: ext3["redis_os"]
+expression: r0() || r1()

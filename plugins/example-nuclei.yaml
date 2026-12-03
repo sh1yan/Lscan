@@ -1,0 +1,28 @@
+# 外部工具插件示例：把 nuclei 接进 Lscan 的统一结果体系
+#
+# 用法：
+#   cp plugins/example-nuclei.yaml plugins/nuclei.yaml
+#   Lscan -h 10.0.0.0/24 -p 80,443,8080 -m nuclei
+#
+# nuclei 的 -json 输出本身就是 JSONL，字段会自动映射：
+#   host / matched-at -> target
+#   template-id       -> plugin
+#   info.severity     -> severity
+#   info.name         -> title
+name: nuclei
+description: "外部插件示例：nuclei 模板扫描（JSONL 结果自动归一）"
+kind: vuln
+ports: [80, 443, 8080, 8443, 9000, 9090]
+default_info: false
+default_attack: false
+dangerous: false
+timeout: 180
+output: jsonl
+severity: medium
+command:
+  - nuclei
+  - -u
+  - "{{url}}"
+  - -silent
+  - -json
+  - -no-color

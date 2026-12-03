@@ -1,0 +1,24 @@
+id: spring-actuator-exposed
+
+info:
+  name: Spring Boot Actuator 端点暴露
+  author: lscan
+  severity: medium
+  description: Actuator 管理端点可匿名访问，可能泄露环境变量、配置与堆转储入口。
+  tags: spring,actuator,unauthorized
+  classification:
+    cwe-id: CWE-200
+
+rules:
+  r0:
+    request:
+      method: GET
+      path: /actuator/env
+    expression: response.status == 200 && response.body.bcontains(b"propertySources") && response.body.bcontains(b"spring.")
+  r1:
+    request:
+      method: GET
+      path: /env
+    expression: response.status == 200 && response.body.bcontains(b"propertySources") && response.body.bcontains(b"systemProperties")
+
+expression: r0() || r1()

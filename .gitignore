@@ -1,0 +1,57 @@
+# ============================ 构建产物 ============================
+/bin/
+.bin/
+# 注意必须锚定根目录：不带斜杠的 `lscan` 会把 cmd/lscan/ 整个入口包一起忽略掉，
+# clone 下来根本编译不出二进制
+/lscan
+/lscan.exe
+/Lscan.exe
+# 交叉编译输出（保留可执行文件本身在 ignore 里，避免 34MB 二进制入库）
+/lscan-linux
+/lscan-darwin
+*.test
+coverage.out
+
+# ============================ 扫描结果 ============================
+/outcome.txt
+# 本地台账（含内网地址与命中，视为敏感文件，不入库）
+lscan.db
+lscan.db-wal
+lscan.db-shm
+*.jsonl
+*.sarif
+report*.txt
+
+# 端口扫描断点文件（-resume）：含完整内网目标集，等同于资产清单
+*.resume
+*.lscan
+resume.afg
+
+# README 示例会直接产出在仓库根目录的报告文件
+/report.html
+/summary.json
+
+# 由 plugins/example-nuclei.yaml 复制出来的成品外部插件（本地配置，不随仓库分发）
+/plugins/nuclei.yaml
+
+# ============================ 本地环境 ============================
+# 机器相关的 Go 缓存/镜像路径（仓库在工作区子目录时通常已在仓库外，
+# 这里保留是为了"把仓库单独 clone 出来也能直接跑"）
+.devrc
+.gocache/
+.gomodcache/
+.gomodcache2/
+.gopath/
+.pnpm-store/
+
+# ============================ IDE / OS ============================
+.idea/
+.vscode/
+.DS_Store
+
+# ============================ 备份与临时 ============================
+# 旧 git 历史备份（bundle / 整目录 tar 包）
+*.bundle
+*.tar.gz
+/.git.bak/
+/tmp*/

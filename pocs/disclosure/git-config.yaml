@@ -1,0 +1,25 @@
+id: git-config-disclosure
+
+info:
+  name: Git 配置泄露（.git/config）
+  author: lscan
+  severity: high
+  description: 站点根目录可访问 .git/config，泄露仓库地址与分支信息，通常意味着源码可被完整还原。
+  tags: disclosure,git,source-code
+  reference:
+    - https://owasp.org/www-project-web-security-testing-guide/
+
+rules:
+  r0:
+    request:
+      method: GET
+      path: /.git/config
+    expression: response.status == 200 && response.body.bcontains(b"[core]") && response.body.bcontains(b"repositoryformatversion")
+    extractors:
+      - name: remote
+        type: regex
+        part: body
+        regex: 'url\s*=\s*(\S+)'
+        group: 1
+
+expression: r0()

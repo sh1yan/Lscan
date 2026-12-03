@@ -1,0 +1,28 @@
+id: redis-unauthorized-lscan
+
+info:
+  name: Redis 未授权访问
+  author: lscan
+  severity: high
+  description: Redis 未设置口令，可直接读取/写入数据，常被用于写入计划任务或 SSH 公钥。
+  tags: redis,unauthorized,nosql
+  classification:
+    cwe-id: CWE-306
+
+rules:
+  r0:
+    request:
+      type: tcp
+      data: "INFO server\r\n"
+      read-size: 2048
+      read-timeout: 3
+    expression: response.raw.bcontains(b"redis_version")
+  r1:
+    request:
+      type: tcp
+      data: "PING\r\n"
+      read-size: 128
+      read-timeout: 3
+    expression: response.raw.bcontains(b"+PONG")
+
+expression: r0() || r1()

@@ -1,0 +1,45 @@
+id: rdp-detect
+
+info:
+  name: RDP Detection
+  author: zan8in
+  severity: info
+  verified: true
+  description: |
+    通过 RDP X.224 连接握手响应识别远程桌面服务，并依据 RDP 协商响应特征识别 Windows 系统版本。
+    shodan: port:3389 product:"Microsoft Remote Desktop Protocol"
+  tags: network,windows,rdp,detect,fingerprint
+  created: 2026/10/14
+
+set:
+  host: request.url.host
+
+rules:
+  r0:
+    request:
+      type: tcp
+      host: "{{host}}"
+      steps:
+        - write:
+            data: "030000130ee00000000000010008000b000000"
+            data-type: hex
+        - read:
+            read-size: 4096
+            read-timeout: 3
+    expression: response.raw.bstartsWith(b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00") || response.raw.bstartsWith(b"\x03\x00\x00\x0b\x06\xd0\x00\x00\x12\x34\x00")
+    extractors:
+      - name: os
+        type: cel
+        value: |
+          response.raw.bstartsWith(b"\x03\x00\x00\x0b\x06\xd0\x00\x00\x12\x34\x00") ? "Windows 2000 / XP" :
+          response.raw.bstartsWith(b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x03\x00\x08\x00\x02\x00\x00\x00") ? "Windows Server 2003" :
+          response.raw.bstartsWith(b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x02\x00\x08\x00\x02\x00\x00\x00") ? "Windows Server 2008" :
+          response.raw.bstartsWith(b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x02\x09\x08\x00\x02\x00\x00\x00") ? "Windows 7 / Server 2008 R2" :
+          response.raw.bstartsWith(b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x02\x01\x08\x00\x02\x00\x00\x00") ? "Windows Server 2008 R2 DC" :
+          response.raw.bstartsWith(b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x02\x1f\x08\x00\x02\x00\x00\x00") ? "Windows 10" :
+          response.raw.bstartsWith(b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x02\x0f\x08\x00\x02\x00\x00\x00") ? "Windows 8 / Server 2012" :
+          response.raw.bstartsWith(b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x02\x0f\x08\x00\x08\x00\x00\x00") ? "Windows Server 2012 R2" :
+          response.raw.bstartsWith(b"\x03\x00\x00\x13\x0e\xd0\x00\x00\x12\x34\x00\x02\x1f\x08\x00\x08\x00\x00\x00") ? "Windows Server 2016 / 2019" :
+          "Windows RDP (unknown version)"
+
+expression: r0()
