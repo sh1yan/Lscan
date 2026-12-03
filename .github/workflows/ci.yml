@@ -43,12 +43,13 @@ jobs:
         run: |
           go mod tidy
           git diff --exit-code go.mod go.sum
-      - name: staticcheck（只扫第一方包，vendor 目录单独跟踪）
-        uses: dominikh/staticcheck-action@v1
-        with:
-          version: "2025.1"
-          install-go: false
-          package: ./internal/... ./cmd/... ./pkg/poc ./pkg/expr ./pkg/webtech ./pkg/mmh3 ./pkg/portdb ./pkg/webdict
+      # 只扫第一方代码：pkg/grdp、pkg/smb、pkg/gosnmp 是 vendor 性质的第三方实现，
+      # 它们的告警单独跟踪，不混进业务改动（也避免把整个 ./... 扫成一片红）。
+      - name: staticcheck（只扫第一方包）
+        run: |
+          go install honnef.co/go/tools/cmd/staticcheck@2025.1
+          "$(go env GOPATH)/bin/staticcheck" \
+            ./internal/... ./cmd/... ./pkg/poc ./pkg/expr ./pkg/webtech ./pkg/mmh3 ./pkg/portdb ./pkg/webdict
 
   cross-build:
     name: build ${{ matrix.goos }}/${{ matrix.goarch }} (cgo=${{ matrix.cgo }})
@@ -77,11 +78,12 @@ jobs:
           GOOS: ${{ matrix.goos }}
           GOARCH: ${{ matrix.goarch }}
         run: |
-          cc_flag=""
+          # 交叉编译器的选择必须走 CC 环境变量；写成 -ldflags "-cc=..." 会被 Go 链接器拒绝
+          # （flag provided but not defined: -cc）。
           if [ "$GOOS" = "windows" ] && [ "$CGO_ENABLED" = "1" ]; then
-            cc_flag="-cc=x86_64-w64-mingw32-gcc"
+            export CC=x86_64-w64-mingw32-gcc
           fi
-          go build -ldflags "-s -w $cc_flag" ./cmd/lscan
+          go build -ldflags "-s -w" -o lscan ./cmd/lscan
       - name: cgo 产物冒烟（-version / -modules）
         if: matrix.cgo == 1 && matrix.goos == 'linux'
         run: |
