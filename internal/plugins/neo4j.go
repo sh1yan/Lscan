@@ -231,7 +231,7 @@ func neo4jBoltHandshake(conn net.Conn, timeout time.Duration) (byte, byte, error
 		0x00, 0x00, 0x00, 0x02, // 2.0
 	}
 	if len(req) != neo4jHandshakeTO {
-		return 0, 0, fmt.Errorf("Bolt 握手报文长度错误: %d", len(req))
+		return 0, 0, fmt.Errorf("bolt 握手报文长度错误: %d", len(req))
 	}
 	if err := writeWithDeadline(conn, req, timeout); err != nil {
 		return 0, 0, err
@@ -259,7 +259,7 @@ func neo4jBoltHello(conn net.Conn, user, pass string, withAuth bool, timeout tim
 		return 0, err
 	}
 	if len(payload) == 0 {
-		return 0, fmt.Errorf("Bolt 无响应体")
+		return 0, fmt.Errorf("bolt 无响应体")
 	}
 	return payload[0], nil
 }
@@ -327,7 +327,7 @@ func neo4jReadChunks(conn net.Conn, timeout time.Duration) ([]byte, error) {
 			return out, nil
 		}
 		if len(out)+n > neo4jMaxChunk {
-			return out, fmt.Errorf("Bolt 响应过大，已截断")
+			return out, fmt.Errorf("bolt 响应过大，已截断")
 		}
 		buf := make([]byte, n)
 		_ = conn.SetReadDeadline(time.Now().Add(timeout))

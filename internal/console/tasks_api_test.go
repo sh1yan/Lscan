@@ -1,7 +1,6 @@
 package console
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 )
@@ -57,7 +56,7 @@ func TestTasksAPIPaginationAndKeyword(t *testing.T) {
 // next_run_at 与 last_run_at 都要是 null，不能是 0001-01-01。
 func TestScheduleJSONNullsZeroTimes(t *testing.T) {
 	srv, _ := newTestServer(t)
-	body := fmt.Sprintf(`{"name":"停用计划","interval_sec":3600,"enabled":false,"scan":{"targets":"127.0.0.1","ports":"18085"}}`)
+	body := `{"name":"停用计划","interval_sec":3600,"enabled":false,"scan":{"targets":"127.0.0.1","ports":"18085"}}`
 	rec, out := do(t, srv, "POST", "/api/schedules", body)
 	if rec.Code != 200 {
 		t.Fatalf("创建计划失败: %d %s", rec.Code, rec.Body.String())

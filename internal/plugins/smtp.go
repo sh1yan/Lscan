@@ -408,11 +408,11 @@ func smtpRelayTest(c *plugin.Context, banner string) (bool, string) {
 		return false, ""
 	}
 
-	code, text, err := smtpCmd(conn, "MAIL FROM:<lscan@example.com>", timeout)
+	code, _, err = smtpCmd(conn, "MAIL FROM:<lscan@example.com>", timeout)
 	if err != nil || code != 250 {
 		return false, ""
 	}
-	code, text, err = smtpCmd(conn, "RCPT TO:<relay-test@"+probeDomain+">", timeout)
+	code, text, err := smtpCmd(conn, "RCPT TO:<relay-test@"+probeDomain+">", timeout)
 	if err != nil {
 		return false, ""
 	}

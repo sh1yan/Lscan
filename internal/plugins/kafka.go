@@ -152,7 +152,7 @@ func kafkaProbeMetadata(c *plugin.Context, timeout time.Duration) (map[string]an
 		return nil, err
 	}
 	if len(payload) < 4 {
-		return nil, fmt.Errorf("Metadata 响应过短: %d 字节", len(payload))
+		return nil, fmt.Errorf("metadata 响应过短: %d 字节", len(payload))
 	}
 	corr := int32(binary.BigEndian.Uint32(payload[0:4]))
 	if corr != 2 {

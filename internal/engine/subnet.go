@@ -22,6 +22,7 @@ const (
 	// 低于这个量级，预筛自身的探测开销摊不平，直接扫更快。
 	subnetProbeThreshold = 1024
 	// subnetSamplePer24 每个 /24 抽几个地址探活
+	//lint:ignore U1000 预筛抽样步长，接入 -subnet-prefilter 时启用
 	subnetSamplePer24 = 4
 	// subnetProbeConcurrency 段级探测并发
 	subnetProbeConcurrency = 256

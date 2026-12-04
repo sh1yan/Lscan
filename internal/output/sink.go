@@ -129,6 +129,8 @@ func NewWithOptions(log *logging.Logger, opt Options) (*Sink, error) {
 }
 
 // mergeKey 同一处发现的粗粒度标识
+//
+//lint:ignore U1000 预留：按粗粒度键归并 Result
 func mergeKey(r plugin.Result) string {
 	return fmt.Sprintf("%s|%d|%s", r.Target, r.Port, r.Plugin)
 }

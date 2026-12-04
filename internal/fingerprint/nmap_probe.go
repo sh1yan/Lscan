@@ -33,21 +33,26 @@ type nmapProbe struct {
 
 // 探针定义。命名与 nmap 的 probe 名对齐，便于对照排查。
 var (
-	probeGenericLines      = nmapProbe{"GenericLines", []byte("\r\n\r\n")}
-	probeGetRequest        = nmapProbe{"GetRequest", []byte("GET / HTTP/1.0\r\n\r\n")}
-	probeHTTPOptions       = nmapProbe{"HTTPOptions", []byte("OPTIONS / HTTP/1.0\r\n\r\n")}
-	probeFourOhFour        = nmapProbe{"FourOhFourRequest", []byte("GET /nmaa-1234-nonexist HTTP/1.0\r\n\r\n")}
-	probeHelp              = nmapProbe{"Help", []byte("HELP\r\n")}
-	probeTLSSessionReq     = nmapProbe{"TLSSessionReq", tlsClientHello()}
+	probeGenericLines = nmapProbe{"GenericLines", []byte("\r\n\r\n")}
+	probeGetRequest   = nmapProbe{"GetRequest", []byte("GET / HTTP/1.0\r\n\r\n")}
+	//lint:ignore U1000 探针库按 nmap probe 全集保留，供指纹扩展调用
+	probeHTTPOptions = nmapProbe{"HTTPOptions", []byte("OPTIONS / HTTP/1.0\r\n\r\n")}
+	//lint:ignore U1000 探针库按 nmap probe 全集保留，供指纹扩展调用
+	probeFourOhFour    = nmapProbe{"FourOhFourRequest", []byte("GET /nmaa-1234-nonexist HTTP/1.0\r\n\r\n")}
+	probeHelp          = nmapProbe{"Help", []byte("HELP\r\n")}
+	probeTLSSessionReq = nmapProbe{"TLSSessionReq", tlsClientHello()}
+	//lint:ignore U1000 探针库按 nmap probe 全集保留，供指纹扩展调用
 	probeDNSVersionBindReq = nmapProbe{"DNSVersionBindReqTCP", dnsVersionBindQuery()}
-	probeJavaRMI           = nmapProbe{"JavaRMI", []byte("JRMI\x00\x02K\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")}
-	probeRPCCheck          = nmapProbe{"RPCCheck", []byte("\x80\x00\x00\x28\x72\xfe\x1d\x13\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01\x86\xa0\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")}
-	probeMSSQL             = nmapProbe{"ms-sql-s", mssqlPreLogin()}
-	probeOracleTNS         = nmapProbe{"oracle-tns", oracleTNSConnect()}
-	probeSocks5            = nmapProbe{"Socks5", []byte("\x05\x01\x00")}
-	probeMemcachedVersion  = nmapProbe{"MemcachedVersion", []byte("version\r\n")}
-	probeDockerVersion     = nmapProbe{"DockerVersion", []byte("GET /version HTTP/1.0\r\n\r\n")}
-	probeHTTPGet404        = nmapProbe{"HTTPGet404", []byte("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")}
+	//lint:ignore U1000 探针库按 nmap probe 全集保留，供指纹扩展调用
+	probeJavaRMI          = nmapProbe{"JavaRMI", []byte("JRMI\x00\x02K\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")}
+	probeRPCCheck         = nmapProbe{"RPCCheck", []byte("\x80\x00\x00\x28\x72\xfe\x1d\x13\x00\x00\x00\x00\x00\x00\x00\x02\x00\x01\x86\xa0\x00\x00\x00\x02\x00\x00\x00\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")}
+	probeMSSQL            = nmapProbe{"ms-sql-s", mssqlPreLogin()}
+	probeOracleTNS        = nmapProbe{"oracle-tns", oracleTNSConnect()}
+	probeSocks5           = nmapProbe{"Socks5", []byte("\x05\x01\x00")}
+	probeMemcachedVersion = nmapProbe{"MemcachedVersion", []byte("version\r\n")}
+	probeDockerVersion    = nmapProbe{"DockerVersion", []byte("GET /version HTTP/1.0\r\n\r\n")}
+	//lint:ignore U1000 探针库按 nmap probe 全集保留，供指纹扩展调用
+	probeHTTPGet404 = nmapProbe{"HTTPGet404", []byte("GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")}
 )
 
 // probeByPort 端口 → 探针序列（按顺序尝试，命中即停）
@@ -361,6 +366,8 @@ func tlsClientHello() []byte {
 }
 
 // dnsVersionBindQuery 构造 CHAOS TXT 查询 version.bind
+//
+//lint:ignore U1000 探针库按 nmap probe 全集保留，供指纹扩展调用
 func dnsVersionBindQuery() []byte {
 	q := []byte{
 		0x12, 0x34, // txid

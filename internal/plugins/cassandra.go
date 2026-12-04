@@ -56,9 +56,9 @@ const (
 	cassandraFlagNoMeta     = 0x0004
 )
 
-// cassandraErrOverloaded 服务端明确在限流（error code 0x1001 overloaded）。
+// errCassandraOverloaded 服务端明确在限流（error code 0x1001 overloaded）。
 // 这类错误不该被当成"密码错"继续猛打：并发降低后同一目标往往就恢复正常。
-var cassandraErrOverloaded = errors.New("cassandra: server overloaded")
+var errCassandraOverloaded = errors.New("cassandra: server overloaded")
 
 func (cassandraPlugin) Meta() plugin.Metadata {
 	return plugin.Metadata{
@@ -204,7 +204,7 @@ func cassandraBrute(c *plugin.Context) {
 	res := runBrute(c, "CASSANDRA", func(ctx context.Context, cred brute.Credential) (bool, map[string]any, error) {
 		ok, err := cassandraAuthProbe(ctx, c, cred.User, cred.Pass)
 		if err != nil {
-			if errors.Is(err, cassandraErrOverloaded) {
+			if errors.Is(err, errCassandraOverloaded) {
 				return false, nil, brute.Throttle(err)
 			}
 			if cassandraIsNetErr(err) {
@@ -252,7 +252,7 @@ func cassandraAuthProbe(ctx context.Context, c *plugin.Context, user, pass strin
 	case cassandraOpcodeError:
 		code, msg := cassandraParseError(body)
 		if code == 0x1001 {
-			return false, fmt.Errorf("%w: %s", cassandraErrOverloaded, truncate(msg, 80))
+			return false, fmt.Errorf("%w: %s", errCassandraOverloaded, truncate(msg, 80))
 		}
 		return false, fmt.Errorf("STARTUP 失败 code=0x%04x: %s", code, truncate(msg, 80))
 	case cassandraOpcodeAuthenticate:
@@ -278,7 +278,7 @@ func cassandraAuthProbe(ctx context.Context, c *plugin.Context, user, pass strin
 	case cassandraOpcodeError:
 		code, msg := cassandraParseError(body)
 		if code == 0x1001 {
-			return false, fmt.Errorf("%w: %s", cassandraErrOverloaded, truncate(msg, 80))
+			return false, fmt.Errorf("%w: %s", errCassandraOverloaded, truncate(msg, 80))
 		}
 		// 0x0100 bad_credentials 是正常失败，其余错误也只是"这组凭据不可用"
 		c.Log.Debug("[CASSANDRA] 凭据 %s 认证失败 code=0x%04x: %s", user, code, truncate(msg, 60))
