@@ -119,6 +119,11 @@ type Server struct {
 	// guard 登录失败限速（按来源 IP），见 loginguard.go
 	guard *loginGuard
 
+	// revoked 已登出的 token（sha256 -> 过期时间）。JWT 本身无状态，
+	// 不给一个"登出即失效"的名单，用户会以为退出登录把会话收回了。
+	revokedMu sync.Mutex
+	revoked   map[string]int64
+
 	pocDir   string
 	pocOnce  sync.Once
 	pocCache []pocItem
@@ -166,6 +171,7 @@ func New(opt Options) (*Server, error) {
 		baseURL:    baseURL,
 		pocDir:     opt.PocDir,
 		guard:      newLoginGuard(),
+		revoked:    map[string]int64{},
 		pocIndex:   map[string]pocItem{},
 		schedStop:  make(chan struct{}),
 	}
@@ -255,10 +261,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("监听 %s 失败: %w", s.addr, err)
 	}
-	srv := &http.Server{
-		Handler:           s,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	srv := s.httpServer()
 	go func() {
 		<-ctx.Done()
 		shutCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
@@ -273,6 +276,23 @@ func (s *Server) Serve(ctx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// httpServer 构造真正监听用的 http.Server。
+//
+// 四个超时一个都不能少：早先只设了 ReadHeaderTimeout，一个慢连接（声明
+// Content-Length: 100 却只发 1 字节）就能把 goroutine 一直挂着——默认只绑
+// 127.0.0.1 时无所谓，用 -web-addr 0.0.0.0 对外就是现成的连接耗尽入口。
+// 控制台没有 SSE / 长轮询接口（日志靠普通 GET 拉取），WriteTimeout 给 60s
+// 对导出几千条 CSV 也够用。
+func (s *Server) httpServer() *http.Server {
+	return &http.Server{
+		Handler:           s,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       60 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 }
 
 // Close 停止所有任务并释放资源
@@ -398,6 +418,25 @@ func atoiDefault(s string, def int) int {
 		return def
 	}
 	return n
+}
+
+// severityList 把 ?severity= 解析成小写级别列表，并校验取值。
+//
+// 早先这里直接 splitCSV 丢给查询：写错一个字母（severity=hig）就得到空列表 +
+// 200，看起来像"没有数据"。CLI 对 -pocsev 是明确报错的，两边口径要一致。
+func severityList(raw string) ([]string, error) {
+	parts := splitCSV(raw)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		lv := strings.ToLower(strings.TrimSpace(p))
+		switch lv {
+		case "critical", "high", "medium", "low", "info":
+			out = append(out, lv)
+		default:
+			return nil, fmt.Errorf("未知级别 %q（可用 critical,high,medium,low,info）", p)
+		}
+	}
+	return out, nil
 }
 
 func splitCSV(s string) []string {

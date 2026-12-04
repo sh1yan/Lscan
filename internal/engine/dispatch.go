@@ -43,7 +43,14 @@ func (e *Engine) dispatch(ctx context.Context, openMap map[string][]int) {
 			}
 		}
 	}
-	wg.Wait()
+	// wg.Wait() 换成有界等待。
+	//
+	// 插件里的阻塞式读（等 banner、等 TLS 握手、等某个库自己实现的超时）不受
+	// ctx 控制，`wg.Wait()` 会一直等下去：Ctrl-C / -gt 到点后进程仍然不退出，
+	// 表现成"按了 Ctrl-C 卡住不动"。这里等到 ctx 结束后再给一个宽限期，
+	// 超时就放弃等待并把还挂着的数量报出来——宁可带着几个 goroutine 退出，
+	// 也不能让整个进程僵死。
+	e.waitBounded(ctx, &wg, "插件分发")
 }
 
 // dispatchUnknownPort 处理"没有专属插件的开放端口"。
@@ -102,16 +109,44 @@ func (e *Engine) dispatchUnknownPort(ctx context.Context, wg *sync.WaitGroup, ho
 // maxFingerprintPerHost 单主机服务指纹探测上限（超出后回落到 webtitle）
 const maxFingerprintPerHost = 32
 
-// servicePluginAlias 把指纹服务名映射到插件名
+// servicePluginAlias 把指纹服务名映射到插件名。
+//
+// 两边名字不一致的在这里对齐；名字一致的也要显式列出来——
+// 空字符串表示"识别出来但没有对应插件"（这类服务只上报指纹，不继续处理）。
+// 漏写一项的后果是：指纹认出来了、插件却没跑，表现为"非标准端口上的
+// 服务永远扫不到东西"，而且没有任何报错。
 var servicePluginAlias = map[string]string{
+	// 名字不一致的
 	"postgresql":    "postgres",
 	"elasticsearch": "elastic",
-	"mongodb":       "mongodb",
-	"memcached":     "memcached",
-	"smtp":          "",
-	"pop3":          "",
-	"imap":          "",
-	"telnet":        "",
+	"amqp":          "rabbitmq",
+	"stomp":         "activemq",
+	"bolt":          "neo4j",
+
+	// 名字一致、但需要参与非标准端口路由的
+	"mongodb":   "mongodb",
+	"memcached": "memcached",
+	"smtp":      "smtp",
+	"pop3":      "pop3",
+	"imap":      "imap",
+	"telnet":    "telnet",
+	"vnc":       "vnc",
+	"rsync":     "rsync",
+	"nfs":       "nfs",
+	"rpcbind":   "nfs", // rpcbind 探到的往往是 NFS 的 RPC 端口
+	"ldap":      "ldap",
+	"jdwp":      "jdwp",
+	"ipmi":      "ipmi",
+	"kafka":     "kafka",
+	"cassandra": "cassandra",
+	"rabbitmq":  "rabbitmq",
+	"activemq":  "activemq",
+	"modbus":    "modbus",
+	"bacnet":    "bacnet",
+	"mqtt":      "mqtt",
+	"dns":       "dns",
+	"tftp":      "tftp",
+	"socks5":    "", // 识别即可，Lscan 没有 socks5 服务端插件
 }
 
 // probeService 对没有专属插件的端口做一次服务指纹探测，命中则上报一条发现。

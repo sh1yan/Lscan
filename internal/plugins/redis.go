@@ -36,6 +36,9 @@ func (redisPlugin) Run(c *plugin.Context) error {
 	if err := redisPing(c.Ctx, c, ""); err == nil {
 		c.Auth("Redis 未授权访问", fmt.Sprintf("%s:%d 无需认证即可执行命令", c.Target.Host, c.Target.Port),
 			map[string]any{"mode": "unauthorized"})
+		// 只有用户显式给了载荷参数才会真的动手（-redis-file / -redis-shell /
+		// -redis-write-path），默认模式到此为止
+		redisReportExploit(c, "")
 		return nil
 	}
 
@@ -53,6 +56,7 @@ func (redisPlugin) Run(c *plugin.Context) error {
 	if res.Hit {
 		c.Auth("Redis 口令命中", fmt.Sprintf("%s:%d %s", c.Target.Host, c.Target.Port, res.Cred.Pass),
 			map[string]any{"pass": res.Cred.Pass})
+		redisReportExploit(c, res.Cred.Pass)
 	} else {
 		c.Miss("[REDIS] %s 未命中", c.Target.Addr())
 	}
@@ -85,6 +89,28 @@ func redisPing(ctx context.Context, c *plugin.Context, password string) error {
 	pingCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	return client.Ping(pingCtx).Err()
+}
+
+// redisReportExploit 执行利用链并把每条动作上报成独立结果。
+//
+// 单独上报（而不是并进"未授权"那一条）的理由：一次利用是**多个可独立成败的
+// 动作**，"写公钥成功但写 webshell 失败"必须能看出来，否则现场只有一个笼统的
+// "Redis 未授权"，运维不知道该相信哪一条。
+func redisReportExploit(c *plugin.Context, password string) {
+	results := redisExploit(c, password)
+	for _, r := range results {
+		data := map[string]any{"action": r.Action}
+		if password != "" {
+			data["pass"] = password
+		}
+		if r.OK {
+			c.Vuln(plugin.SeverityCritical, "Redis "+r.Action, r.Detail, data)
+		} else {
+			// 失败也要报：这说明"未授权成立但利用链走不通"，
+			// 对判断目标的实际风险很关键（例如 CONFIG 被 disable）
+			c.Vuln(plugin.SeverityMedium, "Redis "+r.Action+" 失败", r.Detail, data)
+		}
+	}
 }
 
 func init() { plugin.Register(redisPlugin{}) }

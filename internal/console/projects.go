@@ -86,7 +86,7 @@ func (s *Server) handleProjectItem(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusNotFound, "项目不存在")
 			return
 		}
-		list, err := s.tasksList(id, atoiDefault(r.URL.Query().Get("limit"), 100))
+		list, err := s.tasksList(id, "", atoiDefault(r.URL.Query().Get("limit"), 100), 0)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return

@@ -444,3 +444,37 @@ expression: r0()
 		t.Fatalf("混合通道模板不该被跳过: %+v", col.Skipped)
 	}
 }
+
+// TestFilteredCount 回归：被 -pocsev/-poctag/-pockw 过滤掉的条数要能统计出来。
+// 早先过滤失败只是 continue，Collection 里没有任何痕迹，于是"模板为空"的报错
+// 给不出真正原因（冒号后面空白，或拿无关的 OOB skip 原因冒充）。
+func TestFilteredCount(t *testing.T) {
+	dir := t.TempDir()
+	src := `id: keep-me
+info: {name: Keep, severity: low, tags: rce}
+rules:
+  r0:
+    request: {method: GET, path: /}
+    expression: response.status == 200
+expression: r0()
+`
+	for _, name := range []string{"a.yaml", "b.yaml", "c.yaml"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(src), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	col, err := LoadPath(dir, LoadOptions{Tags: []string{"nosuchtag"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(col.Pocs) != 0 {
+		t.Fatalf("过滤后应为空，实际 %d 条", len(col.Pocs))
+	}
+	// 三个文件同 id：后两个在过滤前就因 id 重复进 Skipped，只有第一个走到过滤
+	if col.Filtered+len(col.Skipped) != 3 {
+		t.Fatalf("过滤 + 跳过应等于文件数 3，实际 filtered=%d skipped=%d", col.Filtered, len(col.Skipped))
+	}
+	if col.Filtered == 0 {
+		t.Fatal("过滤计数为 0：报错时无法说明是过滤条件把模板排除了")
+	}
+}

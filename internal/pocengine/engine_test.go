@@ -431,3 +431,65 @@ expression: |
 		t.Fatalf("提取版本 = %q", out.Extracted["version"])
 	}
 }
+
+// TestStopIfMatchKeepsTemplateExpression 回归：规则 stop_if_match 命中只应停止
+// 后续规则，最终判定仍看模板级 expression。
+//
+// 真实案例：pocs/vulnerability/shiro-key.yaml 先用 r0 确认是 Shiro，
+// 再用 r1（stop_if_match）爆破默认 key。早先 r1 命中即 return Hit=true，
+// 顶层 expression: r0() && r1() 被整体跳过，任意 200 站点都会误报 critical。
+func TestStopIfMatchKeepsTemplateExpression(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 普通站点：没有 rememberMe=deleteMe
+		fmt.Fprint(w, "hello")
+	}))
+	defer srv.Close()
+
+	e := newEngine(t)
+	out := runPoc(t, e, `id: stop-if-match
+info: {name: StopIfMatch, severity: critical}
+rules:
+  r0:
+    request:
+      method: GET
+      path: /
+      headers:
+        cookie: "rememberMe=123"
+    expression: response.raw_header.bcontains(b"rememberMe=deleteMe")
+  r1:
+    stop_if_match: true
+    request:
+      method: GET
+      path: /
+      headers:
+        cookie: "rememberMe=abc"
+    expression: response.status == 200
+expression: r0() && r1()
+`, targetOf(t, srv))
+	if out.Hit {
+		t.Fatalf("r0 不成立时不应命中（当前实现把 stop_if_match 当成整条模板命中）")
+	}
+}
+
+// TestStopIfMatchWithoutExpression 规则命中 + 无模板表达式时仍应命中。
+func TestStopIfMatchWithoutExpression(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "token=abc")
+	}))
+	defer srv.Close()
+
+	e := newEngine(t)
+	out := runPoc(t, e, `id: stop-if-match-only
+info: {name: Only, severity: medium}
+rules:
+  r0:
+    stop_if_match: true
+    request:
+      method: GET
+      path: /
+    expression: response.status == 200
+`, targetOf(t, srv))
+	if !out.Hit {
+		t.Fatalf("无模板表达式时 stop_if_match 命中应算命中，errors=%v", out.Errors)
+	}
+}

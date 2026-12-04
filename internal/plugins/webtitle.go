@@ -60,12 +60,18 @@ func (webtitlePlugin) Run(c *plugin.Context) error {
 	}
 
 	origin := rawURL
-	res, err := c.HTTP.Get(c.Ctx, rawURL, netx.FetchOptions{NoRedirect: true, Timeout: c.Cfg.WebTimeout})
+	// 不再手工跟一跳：跳转交给 HTTP 客户端按 -max-redirect 处理。
+	//
+	// 早先这里是"先 NoRedirect 拿到 302，再手工请求 Location"，两次请求会各自
+	// 计一遍限额——同一个 -max-redirect 在 webtitle 上是 N 跳、在 PoC 上是 N-1 跳；
+	// 而且手工那一步的 client 会继续跟后续跳转，最终地址停在第一跳上，
+	// 于是出现 "code=200 但 url 还是 /r2" 这种对不上的结果。
+	res, err := c.HTTP.Get(c.Ctx, rawURL, netx.FetchOptions{Timeout: c.Cfg.WebTimeout})
 	if err != nil {
 		// http 失败且当前是 http，尝试升级 https
 		if strings.HasPrefix(rawURL, "http://") {
 			alt := strings.Replace(rawURL, "http://", "https://", 1)
-			if r2, err2 := c.HTTP.Get(c.Ctx, alt, netx.FetchOptions{NoRedirect: true, Timeout: c.Cfg.WebTimeout}); err2 == nil {
+			if r2, err2 := c.HTTP.Get(c.Ctx, alt, netx.FetchOptions{Timeout: c.Cfg.WebTimeout}); err2 == nil {
 				rawURL, res = alt, r2
 			}
 		}
@@ -74,22 +80,9 @@ func (webtitlePlugin) Run(c *plugin.Context) error {
 		}
 	}
 
-	// 跟随一次跳转
-	finalURL := rawURL
-	if res.Code >= 300 && res.Code < 400 {
-		if loc := res.Header.Get("Location"); loc != "" {
-			if u, err := url.Parse(loc); err == nil {
-				next := u.String()
-				if !u.IsAbs() {
-					base, _ := url.Parse(rawURL)
-					next = base.ResolveReference(u).String()
-				}
-				if r2, err2 := c.HTTP.Get(c.Ctx, next, netx.FetchOptions{Timeout: c.Cfg.WebTimeout}); err2 == nil {
-					res = r2
-					finalURL = next
-				}
-			}
-		}
+	finalURL := res.FinalURL
+	if finalURL == "" {
+		finalURL = rawURL
 	}
 	// 400 且是 http：部分服务只在 https 上正常响应
 	if res.Code == 400 && strings.HasPrefix(finalURL, "http://") {

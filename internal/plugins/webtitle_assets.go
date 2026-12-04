@@ -55,7 +55,16 @@ func techDB(c *plugin.Context) *webtech.DB {
 	if path := strings.TrimSpace(c.Cfg.FingerprintRules); path != "" {
 		db, err := webtech.LoadCached(path)
 		if err != nil {
+			// 用户显式指定了规则库却加载失败：不能只在 Debug 里留一句，
+			// 否则技术指纹整段失效、页面上只是"tech 字段没了"，很难归因。
 			c.Miss("外部技术指纹库加载失败 %s: %v", path, err)
+			c.Log.Warning("外部技术指纹库加载失败 %s: %v（本次不做技术指纹）", path, err)
+			return nil
+		}
+		// 解析成功但一条规则都没有（例如内容是 `[]`）：同样是"技术指纹静默消失"，
+		// 而且不会有任何报错。这里补一条告警，和加载失败保持一致的可见性。
+		if db == nil || len(db.Rules) == 0 {
+			c.Log.Warning("外部技术指纹库 %s 里没有任何规则（本次不做技术指纹）", path)
 			return nil
 		}
 		return db

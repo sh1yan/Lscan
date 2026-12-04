@@ -600,23 +600,66 @@ func (d *DB) Tasks(limit int) ([]Task, error) { return d.TasksBy(0, limit) }
 // TasksBy 按项目过滤的任务列表。projectID > 0 只看该项目；projectID == 0 看全部；
 // projectID == -1 只看未分组（project_id = 0）。
 func (d *DB) TasksBy(projectID int64, limit int) ([]Task, error) {
+	return d.TasksPage(projectID, "", limit, 0)
+}
+
+// TasksPage 分页读取任务（id 倒序），keyword 命中名称/目标/命令（大小写不敏感）。
+//
+// 控制台任务列表需要真正的分页：早先前端写死 limit=200 并在本地过滤，
+// 超过 200 条的库会被静默截断，而「共 N 条」只数得到当前页。
+func (d *DB) TasksPage(projectID int64, keyword string, limit, offset int) ([]Task, error) {
 	if limit <= 0 {
 		limit = 50
 	}
-	where, args := "", []any{}
-	switch {
-	case projectID > 0:
-		where, args = " WHERE project_id=?", []any{projectID}
-	case projectID < 0:
-		where = " WHERE project_id=0"
+	if offset < 0 {
+		offset = 0
 	}
+	where, args := taskFilterSQL(projectID, keyword)
 	rows, err := d.db.Query(`SELECT id,project_id,name,command,targets,mode,status,error,hosts,alive,ports,findings,started_at,finished_at
-		FROM tasks`+where+` ORDER BY id DESC LIMIT ?`, append(args, limit)...)
+		FROM tasks`+where+` ORDER BY id DESC LIMIT ? OFFSET ?`, append(args, limit, offset)...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	return scanTasks(rows, false)
+}
+
+// CountTasks 统计任务数，过滤口径与 TasksBy 完全一致。
+// 控制台列表需要给"共 N 条"一个权威数字（前端自己数只能数到当前 limit 内）。
+func (d *DB) CountTasks(projectID int64) (int, error) {
+	return d.CountTasksFiltered(projectID, "")
+}
+
+// CountTasksFiltered 统计任务数，过滤口径与 TasksPage 完全一致（项目 + 关键字）。
+func (d *DB) CountTasksFiltered(projectID int64, keyword string) (int, error) {
+	where, args := taskFilterSQL(projectID, keyword)
+	var n int
+	err := d.db.QueryRow(`SELECT COUNT(*) FROM tasks`+where, args...).Scan(&n)
+	return n, err
+}
+
+// taskFilterSQL 拼项目 + 关键字条件（两处必须同源，否则"共 N 条"会和列表对不上）。
+func taskFilterSQL(projectID int64, keyword string) (string, []any) {
+	var conds []string
+	var args []any
+	switch {
+	case projectID > 0:
+		conds = append(conds, "project_id=?")
+		args = append(args, projectID)
+	case projectID < 0:
+		conds = append(conds, "project_id=0")
+	}
+	if kw := strings.TrimSpace(keyword); kw != "" {
+		// LIKE 的通配符要转义，否则用户搜 "10%" 会命中一切
+		kw = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(kw)
+		like := "%" + strings.ToLower(kw) + "%"
+		conds = append(conds, "(LOWER(name) LIKE ? ESCAPE '\\' OR LOWER(targets) LIKE ? ESCAPE '\\' OR LOWER(command) LIKE ? ESCAPE '\\')")
+		args = append(args, like, like, like)
+	}
+	if len(conds) == 0 {
+		return "", args
+	}
+	return " WHERE " + strings.Join(conds, " AND "), args
 }
 
 // Task 读取单个任务

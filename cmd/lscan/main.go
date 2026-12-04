@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"Lscan/internal/ledger"
 	"Lscan/internal/logging"
 	"Lscan/internal/plugin"
+	"Lscan/internal/target"
 	"Lscan/internal/version"
 	"Lscan/pkg/portdb"
 	"Lscan/pkg/webtech"
@@ -59,11 +61,38 @@ func main() {
 	os.Exit(run())
 }
 
+// writeUsageError 参数错误的唯一出口：一行错误 + **恰一份**用法。
+//
+// 用法只打印一次是硬约束，不是风格问题：flag 包在解析失败时会自己打一遍错误
+// 并调用一次 Usage（config.newFlagSet 已把它的输出丢弃），这里再打就是 248 行
+// ——同一段错误出现两次、124 行用法出现两遍。抽成函数是为了能用测试锁住。
+func writeUsageError(w io.Writer, err error) {
+	fmt.Fprintf(w, "参数错误: %s\n", err)
+	io.WriteString(w, config.UsageText())
+}
+
+// exitCodeFor 把引擎的返回值翻译成退出码。
+//
+// 0 = 正常扫完；1 = 扫描异常（断点文件坏、目标解析失败…）；3 = 被中断，
+// 结果不完整（-gt 到点、Ctrl-C、控制台停止）。3 与 2（产物没写出来）分开，
+// 是为了让脚本能一句话判断"这份结果能不能直接当全量报告用"。
+func exitCodeFor(runErr error) int {
+	switch {
+	case runErr == nil:
+		return 0
+	case errors.Is(runErr, engine.ErrAborted):
+		return 3
+	default:
+		return 1
+	}
+}
+
 func run() int {
 	cfg, err := config.Parse(os.Args[1:])
 	if err != nil {
-		// -help：用法已由 flag 包打印过一次，这里安静退出即可
+		// -help：flag 包自己的输出已被 config.newFlagSet 关掉，这里打印唯一一份用法。
 		if errors.Is(err, config.ErrHelp) {
+			os.Stderr.WriteString(config.UsageText())
 			return 0
 		}
 		if errors.Is(err, config.ErrNoTarget) {
@@ -76,8 +105,7 @@ func run() int {
 			}
 			return 1
 		}
-		os.Stderr.WriteString("参数错误: " + err.Error() + "\n")
-		os.Stderr.WriteString(config.UsageText())
+		writeUsageError(os.Stderr, err)
 		return 2
 	}
 
@@ -92,25 +120,44 @@ func run() int {
 		return runWeb(cfg)
 	}
 
-	log := logging.New(cfg.LogLevel, cfg.NoColor, cfg.Quiet)
-	defer log.Close()
-	if cfg.OutputFile != "" {
-		if err := log.OpenFile(cfg.OutputFile); err != nil {
-			os.Stderr.WriteString("打开报告文件失败: " + err.Error() + "\n")
+	// -eh 是参数：写错的排除项在开扫前就按"参数错误"退出（rc=2），
+	// 而不是打完横幅、进引擎准备阶段才报"扫描异常"（rc=1）。
+	// -ehf 的文件内容仍在解析目标时校验，与 -hf/-pf 的非法行保持一致。
+	if !cfg.ShowModule {
+		if err := target.ValidateExcludeExprs(cfg.ExcludeHosts); err != nil {
+			os.Stderr.WriteString("参数错误: " + err.Error() + "\n")
+			os.Stderr.WriteString(config.UsageText())
 			return 2
 		}
 	}
+
+	log := logging.New(cfg.LogLevel, cfg.NoColor, cfg.Quiet)
+	defer log.Close()
+	// -ndjson：stdout 要留给纯 JSON 行（agent / jq 直接消费），
+	// 横幅、日志、人类可读的结果行全部改走 stderr。
+	if cfg.NDJSON {
+		log.SetOutput(os.Stderr)
+	}
+	// -o 是「文本报告」，由 output.Sink 独占写入（结果行 + 截断旧文件）。
+	// 这里不再把 logger 也挂到同一个文件上：两个写者会让每条结果重复两次，
+	// 还会把横幅和 INFO 日志混进报告。日志只走 stdout（-ndjson 时走 stderr）。
 
 	log.Raw("%s", banner())
 
 	// 内置 Web 指纹库预加载：把 1.6 万条规则的解析/编译成本（约 0.2s）放到启动阶段，
 	// 避免第一个目标承担它；同时把「库里有多少条、从哪来」写进日志，便于核对版本。
 	// -nofp 或本次扫描根本用不到 webtitle 时跳过，纯端口扫描不为它付任何代价。
-	if !cfg.Web && !cfg.NoBuiltinFP && usesWebFingerprint(cfg) {
-		if n, cost, err := webtech.BuiltinInfo(); err != nil {
-			log.Warning("内置 Web 指纹库不可用: %v（可用 -fprules 指定外部库）", err)
-		} else {
-			log.Info("已加载内置 Web 指纹库 %d 条（%s，耗时 %s）", n, webtech.BuiltinSource, cost.Round(time.Millisecond))
+	// -fprules 会替换内置库：此时预加载内置库既没意义，日志里那句"已加载内置"
+	// 也会让人误以为走的是内置规则。
+	if !cfg.Web && usesWebFingerprint(cfg) {
+		if path := strings.TrimSpace(cfg.FingerprintRules); path != "" {
+			log.Info("已指定外部 Web 指纹库 %s（替换内置库）", path)
+		} else if !cfg.NoBuiltinFP {
+			if n, cost, err := webtech.BuiltinInfo(); err != nil {
+				log.Warning("内置 Web 指纹库不可用: %v（可用 -fprules 指定外部库）", err)
+			} else {
+				log.Info("已加载内置 Web 指纹库 %d 条（%s，耗时 %s）", n, webtech.BuiltinSource, cost.Round(time.Millisecond))
+			}
 		}
 	}
 
@@ -133,6 +180,21 @@ func run() int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	// -gt 全局超时：给整轮扫描一个硬上界。
+	//
+	// 与 -vuln-budget（单插件预算）是两层不同的保护：那个防"一条模板卡死"，
+	// 这个防"整轮扫描没有上界"。1697 条模板 × N 个目标，最坏路径是
+	// 每目标 10 分钟，没有 -gt 时唯一能停下它的手段是 Ctrl-C。
+	//
+	// 到点后 ctx 取消，引擎会正常走 finish()，已产生的报告/台账照样落盘——
+	// 这是"掐断"，不是"崩掉"。
+	if cfg.GlobalTimeout > 0 {
+		var cancelGT context.CancelFunc
+		ctx, cancelGT = context.WithTimeout(ctx, cfg.GlobalTimeout)
+		defer cancelGT()
+		log.Info("已启用全局超时 -gt %s：到点后中止扫描并写完已有报告", cfg.GlobalTimeout)
+	}
 
 	// 命令行的每次扫描 = 台账里的一条任务
 	var taskID int64
@@ -176,7 +238,12 @@ func run() int {
 		p := eng.Progress()
 		status, errMsg := ledger.TaskDone, ""
 		switch {
-		case ctx.Err() != nil:
+		// 中止 ≠ 失败：台账记 TaskStopped（"这次没扫完"），不是 TaskFailed（"出错了"）。
+		// 顺序也很重要——引擎现在会把中止包成 ErrAborted，若先判 runErr != nil
+		// 就会被记成失败，报表里一堆红色告警其实是自己按了 Ctrl-C。
+		case errors.Is(runErr, engine.ErrAborted) && errors.Is(ctx.Err(), context.DeadlineExceeded):
+			status, errMsg = ledger.TaskStopped, "全局超时 -gt 到点中止"
+		case errors.Is(runErr, engine.ErrAborted) || ctx.Err() != nil:
 			status, errMsg = ledger.TaskStopped, "收到中断信号"
 		case runErr != nil:
 			status, errMsg = ledger.TaskFailed, runErr.Error()
@@ -186,12 +253,33 @@ func run() int {
 		}
 	}
 
-	if runErr != nil {
-		log.Error("扫描异常: %v", runErr)
-		return 1
+	// 退出码：0 正常 / 1 扫描异常 / 3 被中断（结果不完整）。
+	// 早先 -gt 到点与 Ctrl-C 都返回 0，脚本分不出"扫干净了"和"只扫了一半"。
+	if code := exitCodeFor(runErr); code != 0 {
+		if errors.Is(runErr, engine.ErrAborted) {
+			// 中止不是错误：原因已由引擎逐阶段打过，这里只补一句结论。
+			log.Warning("扫描被中止：已完成部分已落盘，结果不完整（退出码 %d）", code)
+		} else {
+			log.Error("扫描异常: %v", runErr)
+		}
+		return code
 	}
+	// 扫描本身成功，但显式要求生成的产物没写出来（目录不存在、只读盘……）：
+	// 这些错误已经各自打过 ERROR，这里把它反映到退出码上，否则 CI 会以为
+	// 报告已生成。退出码与参数错误一致用 2（"这次没按预期产出"）。
+	if repErrs := eng.ReportErrors(); len(repErrs) > 0 {
+		log.Error("有 %d 个报告产物没有写出来（见上方错误），本次按失败退出", len(repErrs))
+		return 2
+	}
+	// ctx 在引擎收尾之后才取消（中止信号与收尾撞在一起）：引擎已经打了「扫描完成」，
+	// 这里仍按"结果不完整"给退出码，别让一次被打断的扫描以 rc=0 收场。
 	if ctx.Err() != nil {
-		log.Warning("收到中断信号，已提前结束（已完成部分已落盘）")
+		reason := "收到中断信号"
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			reason = "全局超时 -gt 到点"
+		}
+		log.Warning("扫描被中止（%s）：已完成部分已落盘，结果不完整（退出码 3）", reason)
+		return 3
 	}
 	return 0
 }

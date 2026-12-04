@@ -39,14 +39,22 @@ func (e *Engine) loadPocs() error {
 		e.stopAutoOOB("没有配置 PoC 目录")
 		return nil
 	}
+	moduleWantsPoc := strings.Contains(strings.ToLower(e.cfg.Module), "poc")
 	if _, err := os.Stat(path); err != nil {
 		if explicit {
 			return fmt.Errorf("PoC 路径不可用 %s: %w", path, err)
 		}
+		// -m poc 是"我就是要跑模板"的显式要求：目录不存在时如果只告警后继续，
+		// poc 伪模块不会被注册，随后 resolvePlugins 会报「未知插件: poc」——
+		// 把"目录没找对"伪装成"插件不存在"，用户会往完全错误的方向排查。
+		if moduleWantsPoc {
+			e.stopAutoOOB("PoC 目录不可用")
+			return fmt.Errorf("PoC 目录不可用 %s：-m poc 需要有效的模板目录（在仓库根目录运行，或用 -pocdir/-poc 指定）", path)
+		}
 		// 默认目录不存在时过去只打 Debug：-satt 用的是默认 ./pocs，
 		// 在别的目录里跑就"一条模板都没加载"却一个字都不提示，
 		// 用户以为 1608 条模板全跑过了。这次扫描确实需要 PoC 时至少给一条 Warning。
-		if e.cfg.Mode == config.ModeAttack || strings.Contains(strings.ToLower(e.cfg.Module), "poc") {
+		if e.cfg.Mode == config.ModeAttack {
 			e.log.Warning("未找到 PoC 目录 %s：本次不会跑任何 Web 漏洞模板（请在仓库根目录运行，或用 -pocdir/-poc 指定）", path)
 		} else {
 			e.log.Debug("未找到 PoC 目录 %s，跳过 PoC 扫描（可用 -poc/-pocdir 指定）", path)
@@ -73,13 +81,13 @@ func (e *Engine) loadPocs() error {
 	if err != nil {
 		return err
 	}
-	moduleWantsPoc := strings.Contains(strings.ToLower(e.cfg.Module), "poc")
 	if len(col.Pocs) == 0 {
 		e.stopAutoOOB("没有可执行的 PoC 模板")
+		reason := pocEmptyReason(col, e.cfg)
 		if explicit || moduleWantsPoc {
-			return fmt.Errorf("PoC 模板为空（%s）：%s", path, col.ReasonSummary())
+			return fmt.Errorf("PoC 模板为空（%s）：%s", path, reason)
 		}
-		e.log.Warning("未加载到可用 PoC 模板（扫描 %d 个文件）：%s", col.Files, col.ReasonSummary())
+		e.log.Warning("未加载到可用 PoC 模板（扫描 %d 个文件）：%s", col.Files, reason)
 		return nil
 	}
 
@@ -234,6 +242,12 @@ func (e *Engine) collectTechIndex() map[string][]string {
 //  1. 用户显式给的 -u/-uf
 //  2. webtitle 已识别出的最终 URL（含跳转后的地址）
 //  3. 端口扫描结果里落在常见 Web 端口上的地址
+//
+// 目标身份是「origin + 应用根目录」，不是纯 origin：子目录部署的业务系统
+// （内网常态）如果用 -u 指定，路径必须带到 PoC 里，否则所有模板都打在站点根上。
+// 例如 -u http://h/app/v1/index.php 会变成目标 http://h/app/v1/，
+// 模板里 path 写 /admin 时请求 http://h/app/v1/admin；想强制回到站点根，
+// 模板里把 path 写成 ^/admin（xray v2 的 ^ 约定）。
 func (e *Engine) collectWebTargets(extraURLs []string, openMap map[string][]int) []string {
 	var out []string
 	seen := map[string]struct{}{}
@@ -259,7 +273,7 @@ func (e *Engine) collectWebTargets(extraURLs []string, openMap map[string][]int)
 				port = "80"
 			}
 		}
-		key := scheme + "://" + net.JoinHostPort(host, port)
+		key := scheme + "://" + net.JoinHostPort(host, port) + webBaseDir(u)
 		if _, ok := seen[key]; ok {
 			return
 		}
@@ -292,4 +306,73 @@ func (e *Engine) collectWebTargets(extraURLs []string, openMap map[string][]int)
 		}
 	}
 	return out
+}
+
+// webBaseDir 把用户给的 URL 折成"应用根目录"，作为 PoC 请求的前缀。
+//
+//	/                     → ""       站点根（与端口扫描产出的目标同一身份）
+//	/app/                 → "/app/"
+//	/app                  → "/app/"  最后一段没有扩展名，按目录处理
+//	/app/v1/index.php     → "/app/v1/"  最后一段像文件名，去掉它
+//	/index.php            → ""       目录就是站点根
+//
+// 这里只按 URL 结构推导，**不做任何"探测 Web 根"的猜测**：猜错会让模板打到
+// 不存在的位置，而且不可复现。想要绝对路径的模板统一用 ^ 前缀回到站点根。
+func webBaseDir(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	p := u.EscapedPath()
+	if p == "" || p == "/" {
+		return ""
+	}
+	if strings.HasSuffix(p, "/") {
+		return p
+	}
+	i := strings.LastIndex(p, "/")
+	last := p[i+1:]
+	if !strings.Contains(last, ".") {
+		// 没有扩展名：当成目录（/app → /app/）
+		return p + "/"
+	}
+	if i <= 0 {
+		// 形如 /index.php、/login.jsp：目录就是站点根
+		return ""
+	}
+	return p[:i+1]
+}
+
+// pocEmptyReason 说明"为什么一条模板都没剩下"。
+// 早先直接拼 ReasonSummary()：过滤条件（-pocsev/-poctag/-pockw）把模板全排除时
+// Skipped 里根本没有记录，于是报错变成「PoC 模板为空（pocs）：」——冒号后面什么都没有；
+// 跑真实模板目录时更糟：44 条 DNS-OOB 的跳过原因会冒充"原因"，把人带去查反连配置。
+func pocEmptyReason(col *poc.Collection, cfg *config.Config) string {
+	var parts []string
+	if col.Filtered > 0 {
+		var conds []string
+		if len(cfg.PocSeverity) > 0 {
+			conds = append(conds, "-pocsev "+strings.Join(cfg.PocSeverity, ","))
+		}
+		if len(cfg.PocTags) > 0 {
+			conds = append(conds, "-poctag "+strings.Join(cfg.PocTags, ","))
+		}
+		if kw := strings.TrimSpace(cfg.PocKeyword); kw != "" {
+			conds = append(conds, "-pockw "+kw)
+		}
+		if len(conds) > 0 {
+			parts = append(parts, fmt.Sprintf("有 %d 条模板被过滤条件排除（%s）", col.Filtered, strings.Join(conds, " ")))
+		} else {
+			parts = append(parts, fmt.Sprintf("有 %d 条模板被过滤条件排除", col.Filtered))
+		}
+	}
+	if s := col.ReasonSummary(); s != "" {
+		parts = append(parts, "跳过原因："+s)
+	}
+	if len(parts) == 0 {
+		if col.Files == 0 {
+			return "目录里没有 .yaml/.yml 模板文件"
+		}
+		return fmt.Sprintf("扫描 %d 个文件，没有可执行的模板", col.Files)
+	}
+	return strings.Join(parts, "；")
 }

@@ -73,7 +73,10 @@ func (d *DB) CreateSchedule(s Schedule) (*Schedule, error) {
 		s.Name = "计划扫描"
 	}
 	now := time.Now()
-	if s.NextRunAt.IsZero() {
+	// 只有"启用"的计划才有下一次执行时间。停用计划填一个未来时间会让页面/接口
+	// 显示一个永远不会触发的日期（v2.3.2 只修了 toggle 与手动执行两条路径，
+	// 创建这条路径漏了）。
+	if s.Enabled && s.NextRunAt.IsZero() {
 		s.NextRunAt = now.Add(time.Duration(s.IntervalSec) * time.Second)
 	}
 	res, err := d.db.Exec(`INSERT INTO schedules(name,project_id,payload,interval_sec,enabled,next_run_at,last_run_at,last_task_id,runs,last_status,created_at)

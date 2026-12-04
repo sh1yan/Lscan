@@ -85,8 +85,9 @@ func TestLegacyFlagsAccepted(t *testing.T) {
 	if err != nil {
 		t.Fatalf("老参数应被接受: %v", err)
 	}
-	if cfg.Legacy.Cookie != "x=1" || cfg.Legacy.PocNum != 30 {
-		t.Fatalf("兼容字段未写入: %+v", cfg.Legacy)
+	// -cookie 已从"兼容保留"升级为真实生效的全局 Cookie（带认证的 PoC 需要它）
+	if cfg.Cookie != "x=1" || cfg.Legacy.PocNum != 30 {
+		t.Fatalf("字段未写入: cookie=%q legacy=%+v", cfg.Cookie, cfg.Legacy)
 	}
 }
 

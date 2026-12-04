@@ -81,6 +81,7 @@ func smbLogin(c *plugin.Context, user, pass string) (bool, error) {
 		Domain:   "",
 		// 注入统一拨号器：socks5 / 限速 / 超时与其它插件保持一致
 		DialFunc: c.DialFunc(),
+		Timeout:  c.Timeout(),
 	}
 	session, err := smbsess.NewSession(opt, false)
 	if err != nil {

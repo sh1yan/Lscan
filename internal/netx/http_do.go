@@ -93,15 +93,39 @@ func (h *HTTPClient) Do(ctx context.Context, spec RequestSpec) (*RichResponse, e
 	if err != nil {
 		return nil, err
 	}
-	// 默认头：UA / Accept；POST 兜底 Content-Type，与主流扫描器行为一致
-	if !spec.SkipDefaultUA {
-		req.Header.Set("User-Agent", DefaultPoCUserAgent)
+	// 默认头：UA / Accept；POST 兜底 Content-Type，与主流扫描器行为一致。
+	//
+	// UA 以「模板自己写的」优先，其次才是全局 -ua（HTTPClient.ua，构造时已把
+	// 用户值或内置默认算好）。早先这里写死 DefaultPoCUserAgent，导致两条链路都失效：
+	// 全局 -ua 对 PoC 无效；模板里写的 User-Agent 也会因为 http.Header 里已有值
+	// 被排到第二个，而 Go 只发第一个 UA（reqWriteExcludeHeader 特殊处理），等于被静默丢弃。
+	tplUA, tplCookie := false, false
+	for _, kv := range spec.Headers {
+		switch {
+		case strings.EqualFold(kv.Key, "User-Agent"):
+			tplUA = true
+		case strings.EqualFold(kv.Key, "Cookie"):
+			tplCookie = true
+		}
+	}
+	if !spec.SkipDefaultUA && !tplUA {
+		// 默认用 PoC 专属 UA（稳定可复现）；用户显式 -ua 时才覆盖。
+		ua := strings.TrimSpace(h.uaOverride)
+		if ua == "" {
+			ua = DefaultPoCUserAgent
+		}
+		req.Header.Set("User-Agent", ua)
 	}
 	if req.Header.Get("Accept") == "" {
 		req.Header.Set("Accept", "*/*")
 	}
 	if len(spec.Body) > 0 && req.Header.Get("Content-Type") == "" {
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	// 全局 -cookie：需要登录态才能验的模板（后台弱口令 / 越权 / 未授权接口）全靠它。
+	// 模板里显式写了 Cookie 就以模板为准，否则整条会话都带上。
+	if h.cookie != "" && !tplCookie {
+		req.Header.Set("Cookie", h.cookie)
 	}
 	for _, kv := range spec.Headers {
 		if strings.EqualFold(kv.Key, "Host") {

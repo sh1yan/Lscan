@@ -81,8 +81,7 @@ func init() {
 		"bcount":       func(a []any) (any, error) { return regexCount(a) },
 
 		// ---------- 编码 / 摘要 ----------
-		"md5":          func(a []any) (any, error) { return digestHex(a, "md5") },
-		"sha1":         func(a []any) (any, error) { return digestHex(a, "sha1") },
+		"md5": func(a []any) (any, error) { return digestHex(a, "md5") }, "sha1": func(a []any) (any, error) { return digestHex(a, "sha1") },
 		"sha256":       func(a []any) (any, error) { return digestHex(a, "sha256") },
 		"sha512":       func(a []any) (any, error) { return digestHex(a, "sha512") },
 		"hex":          func(a []any) (any, error) { return hexEncode(a) },
@@ -93,6 +92,15 @@ func init() {
 		"urlencode":    func(a []any) (any, error) { return urlEncode(a) },
 		"urldecode":    func(a []any) (any, error) { return urlDecode(a) },
 		"faviconHash":  func(a []any) (any, error) { return faviconHash(a) },
+
+		// ---------- 加密构造（Shiro / Weblogic / JWT 类模板的判定前提）----------
+		"aesCBC":        aesCBCEncrypt,
+		"aescbc":        aesCBCEncrypt,
+		"aesGCM":        aesGCMEncrypt,
+		"aesgcm":        aesGCMEncrypt,
+		"aesCBCDecrypt": aesCBCDecrypt,
+		"shiroKey":      shiroKey,
+		"shirokey":      shiroKey,
 
 		// ---------- 随机 / 时间 ----------
 		"randomInt":       randomInt,

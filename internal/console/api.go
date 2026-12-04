@@ -1,9 +1,12 @@
 package console
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -206,9 +209,10 @@ func livePercent(p engine.Progress) int {
 	return pct
 }
 
-// tasksList 任务列表视图。project：>0 只看该项目；-1 = 未分组；缺省/0 = 全部
-func (s *Server) tasksList(projectID int64, limit int) ([]taskView, error) {
-	tasks, err := s.led.TasksBy(projectID, limit)
+// tasksList 任务列表视图。project：>0 只看该项目；-1 = 未分组；缺省/0 = 全部。
+// keyword 由 SQL 过滤（与 CountTasksFiltered 同源，保证"共 N 条"与列表一致）。
+func (s *Server) tasksList(projectID int64, keyword string, limit, offset int) ([]taskView, error) {
+	tasks, err := s.led.TasksPage(projectID, keyword, limit, offset)
 	if err != nil {
 		return nil, err
 	}
@@ -223,14 +227,42 @@ func (s *Server) tasksList(projectID int64, limit int) ([]taskView, error) {
 func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		projectID, _ := strconv.ParseInt(r.URL.Query().Get("project"), 10, 64)
-		list, err := s.tasksList(projectID, atoiDefault(r.URL.Query().Get("limit"), 50))
+		q := r.URL.Query()
+		projectID, _ := strconv.ParseInt(q.Get("project"), 10, 64)
+		// 关键字在服务端过滤：前端本地过滤只能过滤"当前这一页"，
+		// 一旦分页就会搜不到后面的任务。
+		keyword := strings.TrimSpace(q.Get("q"))
+		// size 上限 200：任务行比命中行重得多（每行都带命令与进度）。
+		size := pageSizeOf(q, 50, 200)
+		// 兼容老调用方：早先只认 ?limit=（前端写死 200）。没有 size 时按 limit 取，
+		// 避免脚本升级后端后"突然只拿到 50 条"。
+		if q.Get("size") == "" {
+			if lim := atoiDefault(q.Get("limit"), 0); lim > 0 {
+				size = lim
+				if size > 200 {
+					size = 200
+				}
+			}
+		}
+		page := atoiDefault(q.Get("page"), 0)
+		if page < 0 {
+			page = 0
+		}
+		list, err := s.tasksList(projectID, keyword, size, page*size)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		total, err := s.led.CountTasksFiltered(projectID, keyword)
 		if err != nil {
 			writeErr(w, http.StatusInternalServerError, err.Error())
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"items":         list,
+			"total":         total,
+			"page":          page,
+			"size":          size,
 			"running_tasks": s.mgr.RunningCount(),
 			"project":       projectID,
 		})
@@ -435,9 +467,14 @@ func (s *Server) handleOccurrences(w http.ResponseWriter, r *http.Request) {
 	// 未夹取的 size，于是 ?size=600&page=1 会跳过 600 条却只回 50 行——翻页静默丢数据。
 	size := pageSizeOf(q, 50, 500)
 	taskID, _ := strconv.ParseInt(q.Get("task"), 10, 64)
+	sevs, err := severityList(q.Get("severity"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	f := ledger.OccurrenceFilter{
 		Keyword:    q.Get("q"),
-		Severities: splitCSV(q.Get("severity")),
+		Severities: sevs,
 		TaskID:     taskID,
 		Limit:      size,
 		Offset:     atoiDefault(q.Get("page"), 0) * size,
@@ -528,9 +565,21 @@ func evidenceOf(r plugin.Result) (req, resp string) {
 func extractorsOf(r plugin.Result) map[string]string {
 	out := map[string]string{}
 	for k, v := range r.Data {
-		switch v.(type) {
-		case string, int, int64, float64, bool:
-			out[k] = fmt.Sprint(v)
+		switch x := v.(type) {
+		case string, bool, int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64:
+			out[k] = fmt.Sprint(x)
+		case float64:
+			// Data 经过一次 JSON 往返后数字都是 float64，直接 fmt.Sprint 会用 %g：
+			// 584400791 变成 "5.84400791e+08"、-168445994 变成 "-1.68445994e+08"。
+			// favicon 的 mmh3 几乎必然是 ≥6 位数，复制出去就再也对不上了。
+			// 整数值按整数输出，非整数保留原始精度。
+			if x == math.Trunc(x) && math.Abs(x) < 1e18 {
+				out[k] = strconv.FormatInt(int64(x), 10)
+			} else {
+				out[k] = strconv.FormatFloat(x, 'f', -1, 64)
+			}
+		case json.Number:
+			out[k] = x.String()
 		}
 	}
 	return out
@@ -665,9 +714,14 @@ func (s *Server) handleFindings(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	taskID, _ := strconv.ParseInt(q.Get("task"), 10, 64)
 	size := pageSizeOf(q, 50, 500)
+	sevs, err := severityList(q.Get("severity"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	f := ledger.Filter{
 		Statuses:   splitCSV(q.Get("status")),
-		Severities: splitCSV(q.Get("severity")),
+		Severities: sevs,
 		Plugins:    splitCSV(q.Get("plugin")),
 		TaskID:     taskID,
 		Query:      q.Get("q"),
@@ -694,9 +748,14 @@ func (s *Server) handleFindings(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleFindingsCSV(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	taskID, _ := strconv.ParseInt(q.Get("task"), 10, 64)
+	sevs, err := severityList(q.Get("severity"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	f := ledger.Filter{
 		Statuses:   splitCSV(q.Get("status")),
-		Severities: splitCSV(q.Get("severity")),
+		Severities: sevs,
 		Plugins:    splitCSV(q.Get("plugin")),
 		TaskID:     taskID,
 		Query:      q.Get("q"),
@@ -762,7 +821,11 @@ func (s *Server) handleFindingItem(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err := s.led.SetStatus(id, body.Status, body.Note); err != nil {
-			writeErr(w, http.StatusInternalServerError, err.Error())
+			if errors.Is(err, sql.ErrNoRows) {
+				writeErr(w, http.StatusNotFound, "台账记录不存在")
+				return
+			}
+			writeErr(w, http.StatusInternalServerError, "更新台账状态失败")
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": body.Status, "note": body.Note})
@@ -790,7 +853,11 @@ func (s *Server) handlePocs(w http.ResponseWriter, r *http.Request) {
 	}
 	all := s.pocList()
 	keyword := strings.ToLower(strings.TrimSpace(q.Get("q")))
-	severities := splitCSV(q.Get("severity"))
+	severities, err := severityList(q.Get("severity"))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
 	filtered := make([]pocItem, 0, len(all))
 	for _, p := range all {
 		if keyword != "" &&
@@ -802,8 +869,11 @@ func (s *Server) handlePocs(w http.ResponseWriter, r *http.Request) {
 		}
 		filtered = append(filtered, p)
 	}
+	// 页码夹取必须两头都管：page*size 在 page 很大时会整数溢出成负数，
+	// 只判上界的话 filtered[start:end] 直接 panic（slice bounds out of range [-20:]），
+	// 连接被断开、只留一行服务端堆栈。
 	start := page * size
-	if start > len(filtered) {
+	if start < 0 || start > len(filtered) {
 		start = len(filtered)
 	}
 	end := start + size

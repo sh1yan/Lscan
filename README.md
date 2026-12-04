@@ -3,7 +3,7 @@
 **面向内网的资产扫描与打点工具**：主机存活 → 端口 → 服务指纹 → 口令 / 未授权 / 漏洞验证，一条命令跑完；
 结果落到文本、JSONL、自包含 HTML、汇总 JSON，并自动记入本地 SQLite 台账；内置一套可离线使用的 Web 控制台。
 
-`v2.3.0` · Go 1.20+ · MIT · 无外部服务依赖（不联外网；反连用自建收集器，不依赖公网 DNSLog）
+`v2.3.5` · Go 1.20+ · MIT · 无外部服务依赖（不联外网；反连用自建收集器，不依赖公网 DNSLog）
 
 ---
 
@@ -17,6 +17,7 @@
 - [参数校验与退出码](#参数校验与退出码)
 - [端口扫描内核](#端口扫描内核三态--自适应--断点续扫)
 - [插件清单](#插件清单)
+- [能力扩展说明（新增 21 个插件）](docs/CAPABILITY_EXPANSION.md)
 - [PoC 模板引擎](#poc-模板引擎)
 - [服务指纹：让非标准端口也能被正确调度](#服务指纹让非标准端口也能被正确调度)
 - [反连（OOB）：盲打验证，离线可用](#反连oob盲打验证离线可用)
@@ -27,6 +28,7 @@
 - [开发](#开发)
 - [使用边界](#使用边界)
 - [已知限制](#已知限制)
+- [版本与更新](#版本与更新)
 - [致谢与许可](#致谢与许可)
 
 ---
@@ -44,9 +46,12 @@
 | **服务指纹路由** | 2222 的 SSH、3307 的 MySQL、8081 的 Web 也能被识别并分发到对应插件 |
 | **端口三态 + 自适应** | open / closed / filtered 分明，按主机 RTT 折算超时、按链路档位定预算，断点可续扫 |
 | **内置 Web 指纹库** | 随二进制带 1.6 万条技术指纹（afrog + wappalyzer），含 favicon mmh3 与同源 JS/CSS 指纹 |
-| **本地反连（OOB）** | `-satt` 默认自动起 mock 收集器（`0.0.0.0:9999`，地址按目标推导），89 条盲打模板（SSRF/盲 RCE/Log4j2/JNDI）开箱即用；也可 `-oob-server` 指内网收集器 |
+| **本地反连（OOB）** | `-satt` 默认自动起 mock 收集器（`0.0.0.0:9999`，地址按目标推导），89 条反连模板（SSRF/盲 RCE/Log4j2/JNDI；45 条用本地收集器直接验证，44 条仅 DNS 反连）开箱即用；也可 `-oob-server` 指内网收集器 |
 | **多形态报告** | 文本、JSONL、单文件 HTML、汇总 JSON，四份产物同源 |
 | **本地台账 + 控制台** | 命中自动入库（SQLite），按「目标+端口+插件+标题」去重、四态流转、跨任务累计；自带离线 Web UI |
+| **目标范围可控** | `-eh/-ehf/-ep` 排除主机与端口（大网段避让自己所在段）；`-ao/-nobr/-ntp` 三个"只做一半"的开关 |
+| **三类凭据认证** | 口令字典 / `-upf` 已知 user:pass / `-hash` NTLM pass-the-hash / `-sshkey` 私钥登录 |
+| **nuclei / afrog 直接吃入** | 模板按结构自动识别；社区模板不需要先转换 |
 | **可解释、可复现** | 不加载的模板会给出原因；不做“跑了但永远不命中”的静默丢弃 |
 
 设计取向很明确：**离线、轻量、单机、可审计**。不做多租户、不做会员体系、不做被动代理扫描，也不引入
@@ -105,7 +110,7 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-s -w" -o lscan.exe .
 # 信息收集（默认模式：存活 / 端口 / 服务信息 / Web 指纹）
 ./lscan -h 192.168.1.0/24
 
-# 信息收集 + 口令 / 未授权 / 漏洞验证（含 89 条反连模板，本地收集器自动启用）
+# 信息收集 + 口令 / 未授权 / 漏洞验证（含 89 条反连模板，其中 45 条由本地收集器直接验证）
 ./lscan -h 192.168.1.0/24 -satt
 
 # 只跑指定插件
@@ -113,6 +118,10 @@ CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "-s -w" -o lscan.exe .
 
 # 直接给 URL，只跑 Web 相关
 ./lscan -u http://192.168.1.5:8080 -m webtitle,poc -np
+
+# 子目录部署的业务系统：URL 里的路径会成为 PoC 的基路径
+# （模板 path: /admin → http://192.168.1.5:8080/app/v1/admin）
+./lscan -u http://192.168.1.5:8080/app/v1/ -m poc -np
 
 # 全端口 + JSONL 结果 + 排除 ssh
 ./lscan -h 10.0.0.0/24 -p 1-65535 -tps 2000 -nm ssh -json out.jsonl
@@ -182,7 +191,7 @@ flowchart TD
     M0 --> R["收尾：统计 + 关闭反连收集器"]
     F4 --> R
     R --> O["报告与台账<br/>文本 / JSONL / HTML / 汇总 JSON / SARIF / 资产 CSV<br/>findings + occurrences + assets 入库"]
-    O --> Z["退出码：0 正常结束 / 1 扫描期异常 / 2 开扫前就失败"]
+    O --> Z["退出码：0 正常结束 / 1 扫描期异常 / 2 开扫前就失败 / 3 被中止（结果不完整）"]
 ```
 
 ### 2. 默认信息收集模式（`-h` 只给目标，等价 `-ifms`）
@@ -221,7 +230,7 @@ flowchart TD
     E -->|"无专属插件"| H["服务指纹 Probe（≤2s，单主机上限 32 个端口）<br/>被动 banner + 主动探针 + TLS/HTTP"]
     H -->|"识别为已知服务"| F
     H -->|"识别为 Web 或无法识别"| I["webtitle"]
-    F --> J["④ PoC 阶段<br/>1697 条模板，其中 89 条依赖反连"]
+    F --> J["④ PoC 阶段<br/>1,698 个模板 / 默认加载 1,654 条<br/>89 条依赖反连"]
     G --> J
     I --> J
     J --> K["模板内 oobCheck + 收尾滞后校验（-oob-wait）<br/>命中记录请求 / 响应 / 来源地址"]
@@ -237,14 +246,16 @@ flowchart TD
 
 | 参数 | 说明 |
 |---|---|
-| `-h, -host` | 目标：`1.2.3.4` / `1.2.3.1-255` / `1.2.3.0/24` / `a.com`，逗号分隔 |
+| `-h, -host` | 目标：`1.2.3.4` / `1.2.3.1-255` / `1.2.3.0/24` / `a.com`，逗号分隔。写成 `host:port` 时扫「默认端口表 + 该端口」；只扫单个端口请用 `-p` |
 | `-hf` | 目标文件（每行一个 IP / CIDR / `host:port`，`#` 开头为注释；`host:port` 只对该主机生效，见下） |
-| `-p` / `-pf` | 端口列表 / 端口文件：`22` `1-65535` `22,80,3306` |
-| `-u` / `-uf` | 直接给 URL（跳过主机与端口阶段，只跑 Web / PoC） |
-| `-m` / `-nm` | 只运行 / 排除指定插件（逗号分隔，支持别名） |
+| `-p` / `-pf` | 端口列表 / 端口文件：`22` `1-65535` `22,80,3306`（两者只能给一个，同时给直接报错；`-apon` 与二者互斥） |
+| `-u` / `-uf` | 直接给 URL（跳过主机与端口阶段，只跑 Web / PoC）。**带路径的 URL 会成为 PoC 的基路径**：`http://h/app/v1/index.php` → 模板 `path: /admin` 请求 `http://h/app/v1/admin`；同 origin 的不同路径是**不同目标**；要打站点根就把模板 path 写成 `^/admin`（见 [POC_GUIDE](docs/POC_GUIDE.md)「path 的解析规则」） |
+| `-m` / `-nm` | 只运行 / 排除指定插件（逗号分隔，支持别名）。`-m portscan`/`survival` 是引擎阶段；`-m fingerprint` 只跑服务指纹（自动带端口阶段），`-nm fingerprint` 等价 `-nosp` |
 | `-ifms` / `-satt` | 信息收集模式（默认）/ 全量扫描探测模式 |
-| `-apon` | 全端口扫描 |
+| `-apon` | 全端口扫描（与 `-p`/`-pf` 互斥：同时给会直接报错） |
 | `-np` | 跳过存活探测 |
+| **`-eh` / `-ehf`** | **排除主机**：`-eh 10.0.0.1,10.0.1.0/24` / 文件（每行一个，支持 `#` 注释） |
+| **`-ep`** | **排除端口**：`-ep 22,8000-8010`（对 `-p`/`-pf`/`-apon`/默认端口表/`-hf` 的 `host:port` 一律生效） |
 
 #### `-hf` 里的 `host:port` 是逐主机约束
 
@@ -289,8 +300,37 @@ flowchart TD
 | `-no-adaptive` | 关闭「按主机 RTT 折算」的自适应连接超时（默认开） |
 | `-link-profile` | 链路档位 `auto` / `lan` / `metro` / `wan`：决定全端口扫描的预算与速率上限 |
 | `-resume` | 断点文件：存在则跳过已完成主机续扫，运行中持续写进度（签名覆盖目标+端口集，且要求目标顺序一致，改动后需换文件） |
-| `-states` | 逐条上报 `closed` / `filtered` 端口判定（默认只给汇总计数） |
+| `-states` | 逐条上报 `closed` / `filtered` 端口判定（默认只给汇总计数；开关打开后 Info 级可见） |
+| **`-gt`** | **全局超时**：`-gt 3600` 或 `-gt 1h`。到点中止扫描并**写完已有报告**（与单插件的 `-vuln-budget` 是两层预算） |
+| **`-nsp`** | 关闭子网预筛（默认对 >1024 个目标按 /24 抽样跳过空段） |
+| **`-iface`** | 绑定本地出口 IP（多网卡 / 多 VPN 时必须，日志会回显实际绑定的地址；非本机地址直接报错） |
+
+### 阶段开关（只做一半的扫描）
+
+| 参数 | 说明 |
+|---|---|
+| **`-ao`** | 仅存活探测：摸底场景只关心"哪些机器活着"，端口与插件一律不跑 |
+| **`-nobr`** | 禁用**全部口令类插件**（按插件类别过滤，不是按名字列表——新增插件不会漏）。只做信息收集与未授权/漏洞检测 |
+| **`-ntp`** | 存活探测禁用 TCP 补充探测（只信 ICMP） |
+
+```bash
+./lscan -h 10.0.0.0/16 -ao -gt 600                    # 只摸底
+./lscan -h 10.0.0.0/16 -satt -nobr                    # 只测绘，不打任何认证
+./lscan -h 10.0.0.0/16 -eh 10.0.5.0/24 -ep 25,9100    # 跳过办公段与打印机端口
+```
+
+### 凭据
+
+| 参数 | 说明 |
+|---|---|
 | `-user` / `-userf` / `-pwd` / `-pwdf` | 自定义账号 / 密码字典 |
+| **`-upf`** | **用户:密码对文件**（每行 `user:pass`）。给了它**就不再跑笛卡尔积**——已知有效凭据直连验证，快两个数量级且不触发锁定 |
+| **`-hashf` / `-hash`** | **NTLM hash**（SMB/WMI pass-the-hash）。接受 32 位 hex、`LM:NT`（自动取 NT 段）、`0x` 前缀三种写法 |
+| **`-sshkey`** | SSH 私钥文件（密钥登录；启动时解析，非法/加密私钥直接报错） |
+| **`-domain`** | 认证域（SMB / LDAP） |
+
+密码字典里写 `{user}123`、`{user}@2019` 会按**每个账号**派生成 `<user>123` 的变体
+（渲染在爆破引擎里按各插件自己的账号列表做，不是用全局账号表预展开）。
 
 ### 参数校验与退出码
 
@@ -305,6 +345,10 @@ flowchart TD
 | `-t 0` / `-tps 0` / `-wt -3` | 静默回落默认值 | `参数错误: -t 爆破并发必须 ≥ 1（当前 0）` |
 | `-rate -1` | 静默变成不限速 | `参数错误: -rate 每秒请求上限不能为负（当前 -1；0 表示不限速）` |
 | `-time 0` / `-wto 0` | 回落 2s / 3s | `参数错误: -time 超时必须大于 0（当前 0s）` |
+| `-time abc` / `-time=` | 静默当默认值 | `参数错误: -time 无法解析时长 "abc"…`；多个时长同时写错时按声明顺序全部列出 |
+| `-p 80 -pf ports.txt` | 静默按 `-p` 执行 | `参数错误: -p 与 -pf 不能同时使用：请二选一` |
+| `-o x -db x` / `-o x -resume x` | 两个写者互相覆盖，exit 0 | `参数错误: -o 与 -db 不能指向同一个文件（x）：两个写者会互相覆盖` |
+| `-eh 999.0.0.1` | 打完横幅才报「扫描异常」，exit 1 | `参数错误: 排除项 "999.0.0.1" 不是合法 IP（每段取值应为 0-255）`，exit 2 |
 
 退出码：
 
@@ -313,11 +357,13 @@ flowchart TD
 | `0` | 扫描正常结束（含"零命中"——有没有命中看报告，不代表失败）；`-help` / 不带参数也返回 0 |
 | `1` | 扫描期异常：目标解析/展开失败（如超过 419 万台）、断点文件不匹配或损坏 |
 | `2` | 开扫前就失败：参数取值非法、`-m` 里有未知插件、`-poc` 路径不可用、报告文件打不开；同时打印用法 |
+| `3` | 被中止，**结果不完整**：`-gt` 到点、Ctrl-C、控制台停止任务。已完成的命中/资产照常落盘，报告照常生成，日志末行是「扫描中止（结果不完整）」，不是「扫描完成」 |
 
 ```bash
 ./lscan -p 100-1 -h 10.0.0.0/24          # exit 2，参数错误
 ./lscan -h 10.0.0.0/8 -np                # exit 1，目标段超过单次展开上限
 ./lscan -resume bad.resume -h 10.0.0.5   # 若 bad.resume 已损坏/签名不匹配：exit 1
+./lscan -h 10.0.0.0/16 -np -gt 30s        # 到点中止：exit 3（部分结果已落盘，别当全量报告）
 ```
 
 写错参数后脚本会立刻失败，不会把"零结果"当成"扫干净了"。
@@ -376,22 +422,27 @@ flowchart TD
 
 | 参数 | 说明 |
 |---|---|
-| `-o` | 文本报告（默认 `outcome.txt`） |
-| `-json` | JSONL 结果，每行一条 `Result` |
+| `-o` | 文本报告（默认 `outcome.txt`，每次运行覆盖；与 `-json` 不能同路径） |
+| `-json` | JSONL 结果，每行一条 `Result`（`Data` 为嵌套结构） |
+| **`-ndjson`** | **扁平 NDJSON 打到 stdout**，供 agent / `jq` 管道消费（`type`/`target`/`port`/`severity`/`username` 在第一层）。开启后横幅/日志/人类可读行全部走 stderr，stdout 只有 JSON |
+| **`-flush`** | 每 N 条结果 flush 落盘（**默认 1 = 每条**；`0` = 只在结束时）。默认值保证 `kill -9` / OOM 时不丢已产生的结果 |
 | `-html` | 自包含 HTML 报告（单文件、无外链、离线可开、可打印 PDF） |
 | `-json-summary` | 汇总 JSON（`meta` + `summary` + `results`） |
 | `-sarif` | SARIF 2.1.0 报告（GitHub Code Scanning / DefectDojo 等平台可直接读） |
 | `-assets` | 资产清单 CSV（`host,port,service,title,tech,url`），CLI 单次扫描就能出 |
-| `-logl` / `-q` / `-no-color` | 日志等级 0-5（默认 3）/ 静默只输出命中 / 关闭颜色 |
+| `-logl` / `-q` / `-no-color` | 日志等级 0-5（默认 3）/ 静默只输出命中 / 关闭颜色。**ERROR 不受这两者影响，始终输出**（否则失败时只剩一个退出码，没有任何原因） |
 
 ### 网络
 
 | 参数 | 说明 |
 |---|---|
 | `-socks5` / `-proxy` | SOCKS5 / HTTP 代理，**全流量生效**（含 SMB、RDP、SNMP、PoC tcp/udp） |
+| **`-ua`** | 自定义 User-Agent |
+| **`-cookie`** | 全局 Cookie：带登录态的 PoC（后台弱口令、越权、未授权接口）靠它才能跑 |
+| **`-max-redirect`** | HTTP 最大重定向次数（默认 10；`0` = 完全不跟随；`N` = 最多跟 **N 跳**，`webtitle` 与 PoC 同一口径） |
 | `-nosp` | 关闭服务 banner 指纹（非标准端口的服务识别） |
 | `-nofp` | 关闭内置 Web 技术指纹库（默认启用，约 1.6 万条） |
-| `-fprules` | 外部 Web 技术指纹规则（wappalyzer 格式 YAML），**替换**内置库 |
+| `-fprules` | 外部 Web 技术指纹规则（wappalyzer 格式 YAML），**替换**内置库；文件不可用时 WARN 并关闭技术指纹 |
 | `-fpassets` | 抓几个同源 JS/CSS 做内容指纹（默认 10，0 关闭） |
 
 ### PoC 模板
@@ -400,10 +451,49 @@ flowchart TD
 |---|---|
 | `-poc` | PoC 文件或目录（独占，优先于 `-pocdir`） |
 | `-pocdir` | 模板目录（默认 `./pocs`） |
-| `-pocsev` / `-poctag` / `-pockw` | 按级别 / 标签 / 关键字（id、name、tags）筛选 |
+| `-pocsev` / `-poctag` / `-pockw` | 按级别 / 标签 / 关键字（id、name、tags）筛选；`-pocsev` 只接受 `critical,high,medium,low,info`，写错直接报错 |
 | `-pocmax` / `-poct` | 最多加载多少条模板 / 单目标内 PoC 并发（默认 8） |
 | `-poc-cache` | 同一目标内对相同 GET 请求做 5s 复用（默认关，省约 170 次重复请求/目标；缓存 key 含 `follow_redirects`，不同重定向策略不会串用） |
 | `-vuln-budget` | 单目标漏洞类插件（含 PoC）执行预算（默认 10m）。打穿即中止并在收尾日志里告警「可能漏扫」，而不是静默砍掉 |
+
+模板格式**按结构自动识别**，不看后缀：
+
+| 格式 | 识别依据 |
+|---|---|
+| Lscan / xray v2 | 有 `rules` 段 |
+| afrog | 与 xray 结构接近，走同一条路径 |
+| **nuclei** | 有 `http` / `requests` 段且没有 `rules` 段，由 `pkg/poc/nuclei.go` 适配（`word`/`regex`/`status`/`size`/`binary`/`dsl` matcher → Lscan 表达式，`matchers-condition` → `&&`/`\|\|`） |
+
+nuclei 模板可直接吃，不需要先转换：
+
+```bash
+./lscan -u https://target -m poc -poc ~/nuclei-templates/http/cves/ -pocsev critical,high
+```
+
+表达不出来的 matcher（如 `xpath`）会让**整条规则跳过并报错**，不生成"永远为假"或
+"请求成功即命中"的规则——半吊子转换比不加载有害得多。
+
+表达式引擎新增加解密原语（`aesCBC` / `aesGCM` / `aesCBCDecrypt` / `shiroKey`），
+这让 Shiro key 爆破、Weblogic T3、JWT 伪造这类"先构造加密载荷再判定"的模板第一次能写出来：
+
+```bash
+./lscan -u http://target -m poc -poc pocs/vulnerability/shiro-key.yaml -np
+```
+
+### Redis 利用链
+
+默认**只检测未授权**，只有显式给了载荷参数才动手：
+
+| 参数 | 说明 |
+|---|---|
+| `-redis-file` | 本地公钥文件 → 写目标 `~/.ssh/authorized_keys` |
+| `-redis-shell` | 写 webshell 的绝对路径（如 `/var/www/html/s.php`） |
+| `-redis-write-path` | 任意文件写入的目标路径 |
+| `-redis-write-content` / `-redis-write-file` | 写入内容 / 从本地文件读 |
+| `-noredis` | 显式关闭利用，只报未授权 |
+
+每条动作**单独上报**（"写公钥成功但写 webshell 失败"必须能看出来）。未实现主从复制 RCE——
+它需要扫描器自起伪造 master，且失败会在目标留下 `SLAVEOF` 配置。
 
 ### 反连（OOB）
 
@@ -437,6 +527,9 @@ flowchart TD
 
 ## 插件清单
 
+> 相对 v2.3.0 公开版本新增 21 个插件（未授权类 6 + 中间件 5 + 明文协议 4 + 工控基础协议 6），
+> 新增参数的完整说明见 [docs/CAPABILITY_EXPANSION.md](docs/CAPABILITY_EXPANSION.md)。
+
 ### 信息收集（默认模式执行）
 
 | 插件 | 端口 | 说明 |
@@ -444,34 +537,53 @@ flowchart TD
 | `webtitle` | 任意 | Web 标题 / 状态码 / 响应长度 / 技术指纹（内置 1.6 万条规则 + favicon mmh3 + 同源资源指纹） |
 | `netbios` | 139（+137/udp） | NetBIOS 计算机名 / 域 / 系统版本 |
 | `find-net` | 135 | DCOM 探测主机名与域 |
+| `dns` / `dnstcp` | 53/udp · 53/tcp | DNS 版本（CHAOS version.bind）+ 开放递归检测 |
+| `bacnet` | 47808/udp | BACnet/IP 楼宇自控设备识别 |
 | `survival` / `portscan` | — | 引擎阶段：存活探测（ICMP，失败回退 TCP）/ 端口扫描 |
 
 ### 口令与未授权（`-satt` 执行）
 
 | 插件 | 端口 | 说明 |
 |---|---|---|
-| `ssh` | 22 | 版本识别 + 口令爆破 |
+| `ssh` | 22 | 版本识别 + 口令爆破（支持 `-sshkey` 私钥登录） |
 | `ftp` | 21 | 口令爆破 + 登录后目录列举 |
-| `smb` | 445 | SMB 口令爆破 |
+| `smb` | 445 | SMB 口令爆破（支持 `-hash` pass-the-hash） |
 | `rdp` | 3389 | RDP 口令爆破 |
 | `mysql` `mssql` `postgres` `oracle` | 3306 / 1433 / 5432 / 1521 | 数据库口令爆破 |
-| `redis` | 6379 | 未授权 → 口令爆破 |
+| `redis` | 6379 | 未授权 → 口令爆破 → **写公钥/webshell/任意文件**（需显式参数） |
 | `mongodb` | 27017 | 匿名访问 → 口令爆破 |
 | `memcached` | 11211 | 未授权访问 |
 | `elastic` | 9200 | 未授权 → 口令爆破 |
 | `snmp` | 161/udp | 团体名探测 + 系统信息读取 |
+| `telnet` | 23/2323 | 弱口令 + **无认证直接给 shell** |
+| `smtp` | 25/465/587 | 开放中继 + VRFY 用户枚举 + 弱口令 |
+| `pop3` / `imap` | 110/995 · 143/993 | 用户枚举 + 弱口令（IMAP 含 `PREAUTH` 免认证） |
+| `ldap` | 389 | **匿名绑定** + RootDSE 域信息 + 弱口令 |
+| `rabbitmq` | 5672/15672 | 管理台未授权 + AMQP 协议级口令校验 |
+| `neo4j` | 7474/7687 | HTTP API 未授权 + Bolt 默认口令 |
 
 ### 漏洞验证（`-satt` 执行）
 
 | 插件 | 端口 | 说明 |
 |---|---|---|
-| `poc` | Web | YAML 模板驱动的 Web 漏洞验证（见 [docs/POC_GUIDE.md](docs/POC_GUIDE.md)） |
+| `poc` | Web | YAML 模板驱动的 Web 漏洞验证（xray v2 兼容，**自动识别 nuclei / afrog 格式**） |
 | `ms17010` | 445 | MS17-010 永恒之蓝检测（含 DOUBLEPULSAR 判定） |
 | `smbghost` | 445 | CVE-2020-0796 检测 |
 | `rmi` | 1099 | RMI Registry 反序列化风险 |
 | `docker` | 2375 | Docker Remote API 未授权 |
 | `k8s` | 6443 / 10250 / 2379 | K8s API Server / kubelet / etcd 未授权 |
 | `zookeeper` | 2181 | 未授权访问（四字命令） |
+| **`vnc`** | 5900-5905 | **无密码 VNC**（命中即等于桌面可控） |
+| **`jdwp`** | 5005/8000/8787 | **JDWP 调试口**（命中即等于 Java 进程 RCE） |
+| **`rsync`** | 873 | 未授权模块列举 |
+| **`nfs`** | 2049 | Exports 未授权（RPC NULL + MOUNT EXPORT） |
+| **`ipmi`** | 623/udp | CVE-2013-4786 RAKP hash 泄露 |
+| **`activemq`** | 8161/61613 | 控制台未授权 / STOMP 未授权 / CVE-2016-3088 路径 |
+| **`kafka`** | 9092-9094 | 未授权 topic 列举（ApiVersions 匿名应答） |
+| **`cassandra`** | 9042 | 未授权 CQL（STARTUP→READY，可读 release_version） |
+| **`modbus`** | 502 | 工控未授权寄存器读取 |
+| **`mqtt`** | 1883/8883 | 匿名访问 |
+| **`tftp`** | 69/udp | 未授权文件读取（网络设备配置泄露） |
 
 ### 仅在显式指定时执行
 
@@ -522,7 +634,8 @@ expression: r0()
 - **判定**：CEL 风格表达式（`response.status == 200 && response.body.bcontains(b"...")`）、命名组正则、`versionCompare`；
 - **爆破**：`brute` 的 `pitchfork` / 笛卡尔积 + `commit` 策略 + 单规则请求上限（默认 3000）；
 - **提取**：`regex` / `kval` / `json` / `literal` / `cel`，兼容旧式 `output`；
-- **控制流**：`stop_if_match` / `stop_if_mismatch`，`r0() || r1()` 短路优化；
+- **控制流**：`stop_if_match` / `stop_if_mismatch`，`r0() || r1()` 短路优化；`stop_if_match` 只停止后续规则，最终判定仍以模板级 `expression` 为准；
+- **目标基路径**：`path` 是拼在「目标基路径」后面的——`-u http://h/app/` 的基路径是 `/app/`，`path: /admin` 请求 `/app/admin`；`^/admin` 才从站点根开始（规则表见 [POC_GUIDE](docs/POC_GUIDE.md)）；
 - **门控**：`info.requires` + `-fprules` 技术指纹，明确不匹配的技术栈直接跳过，不发请求；
 - **证据**：命中时保留请求 / 响应文本（最多 5 条），进 JSONL 与报告。
 
@@ -545,11 +658,18 @@ expression: r0()
 | `pocs/template.yaml`、`pocs/tcp-demo.yaml` | 带注释的模板写法样例（HTTP / TCP） |
 | `pocs/IMPORT.md` | 导入清单：复制了什么、跳过了什么、为什么 |
 
-合计 **1697 条**（1676 条从上游导入 + 21 条本地维护），其中 **89 条依赖反连（OOB）**。
-这 89 条是「启用反连口径」导入的，随仓库一起分发；`-satt` 默认会把本地收集器起起来，
-所以它们开箱即用（见下文「反连（OOB）」）——不想要这套能力就加 `-oob-auto=false`。
+合计 **1,698 个模板文件**（1,677 条从上游导入 + 21 条本地维护），其中 **89 条依赖反连（OOB）**：
+45 条能由本地收集器直接验证，44 条只依赖 `{{oob.DNS}}`（没有 `-oob-dns-suffix` 时验不回来，加载期跳过并记原因）。
 
-> 这 1697 条**全部默认加载，不做风险过滤**。其中约 50 条 RCE 类模板的请求会写文件或执行命令
+实际加载口径随反连配置变化：
+
+| 场景 | 加载 | 跳过 |
+|---|---|---|
+| 默认（`-oob-auto` 开，`-satt` / `-m poc`） | **1,654 条** | 44 条（只依赖 DNS 反连） |
+| `-oob-auto=false` | 1,609 条 | 89 条（依赖反连平台） |
+| 配了 `-oob-dns-suffix` | 1,698 条 | — |
+
+> 这些模板**默认全部加载，不做风险过滤**（唯一例外是上表那 44 条 DNS 反连模板）。其中约 50 条 RCE 类模板的请求会写文件或执行命令
 > （上游模板为了证明漏洞真实存在就是这么写的，例如上传一个随后 `unlink(__FILE__)` 的 php 文件）。
 > 靶场/授权环境可以直接跑；生产环境请用 `-pocsev` / `-poctag` / `-pockw` / `-poc` 自己收窄。
 
@@ -567,7 +687,7 @@ expression: r0()
 ./lscan -u http://10.0.0.5:8080 -m poc -poc ./pocs -pockw thinkphp -np
 ```
 
-内置语料共 **1697 条模板、4816 条表达式**，其中 2 条上游模板引号写错（`panel-detect`），
+内置语料共 **1,698 个模板文件（默认加载 1,654 条）、4,213 条表达式**，其中 2 条上游模板引号写错（`panel-detect`），
 加载期编译失败、运行期该规则判失败不命中；`go test ./pkg/poc -run TestCompileCorpus -v` 可核对
 （测试按「含反连模板」口径加载）。
 
@@ -586,12 +706,12 @@ go run ./cmd/pocimport -src ../afrog/pocs/afrog-pocs -dst pocs
 go run ./cmd/pocimport -src ../afrog/pocs/afrog-pocs -dst pocs -dry-run
 ```
 
-两种导入口径，差别就是那 89 条盲打模板要不要：
+两种导入口径，差别就是那 89 条依赖反连的模板要不要：
 
 ```bash
-# 当前仓库用的口径（启用反连）：可用 1676 / 跳过 30（gopoc 21 + javascript 9）
+# 当前仓库用的口径（保留反连模板）
 go run ./cmd/pocimport -src ../afrog/pocs/afrog-pocs -dst pocs -allow-oob
-# 离线口径（不带反连模板）：可用 1587 / 跳过 119（再多 89 条反连模板）
+# 离线口径（跳过反连模板）
 go run ./cmd/pocimport -src ../afrog/pocs/afrog-pocs -dst pocs
 ```
 
@@ -736,8 +856,9 @@ expression: r0() && oobCheck(oob.ProtocolHTTP, 3)   # 3s 内等到回连就算�
 
 两件事都由默认行为兜住了，不需要额外操作：
 
-1. **语料**：随仓库的 `pocs/` 是按「启用反连」口径导入的，89 条盲打模板（Log4j2、SSRF、
-   XXE 外带、Fastjson/JNDI…）都在里面。自己按离线口径重导时会丢掉它们
+1. **语料**：随仓库的 `pocs/` 是按「启用反连」口径导入的，89 条反连模板（Log4j2、SSRF、
+   XXE 外带、Fastjson/JNDI…）都在里面：45 条由本地 HTTP 收集器验证，44 条只依赖 DNS 反连
+   （要 `-oob-dns-suffix` 才有意义）。自己按离线口径重导时会丢掉全部 89 条
    （见「更新语料」的两种口径）；
 2. **运行**：`-satt` / `-m poc` 默认自动起收集器，`AllowOOB` 为真，模板正常加载。
 
@@ -745,7 +866,7 @@ expression: r0() && oobCheck(oob.ProtocolHTTP, 3)   # 3s 内等到回连就算�
 
 ```
 自动反连已启用：http://10.0.0.5:9999（本机监听 [::]:9999；本次扫描结束后关闭，-oob-auto=false 可关掉）
-已加载 1697 条 PoC 模板（扫描 1697 个文件，耗时 129ms），其中 89 条依赖反连
+已加载 1654 条 PoC 模板（扫描 1698 个文件，耗时 182ms），其中 45 条依赖反连，跳过 44 条（只依赖 DNS 反连（需 -oob-dns-suffix 指向可控权威域名）×44）
 ```
 
 只有下面几种情况才会"有反连能力但没生效"，日志里都有对应说明：
@@ -753,8 +874,8 @@ expression: r0() && oobCheck(oob.ProtocolHTTP, 3)   # 3s 内等到回连就算�
 或者用离线口径重新导入过语料。
 
 **反连模板是要等的**：每条都可能在 `oobCheck` 或滞后校验上最多等 3 秒（`-oob-wait`）。
-单个 Web 目标（M2 Pro，默认 `-poct 8`，1,608 条普通模板）：约 42 s，加上 89 条反连模板后
-约 73 s（`-oob-wait 0`）/ 101 s（默认 3 s）——多出来的就是等待回连的时间。
+单个 Web 目标（M2 Pro，默认 `-poct 8`，默认口径加载 1,654 条）：`-oob-wait 0` 约 49 s，
+默认 3 s 约 64 s——多出来的就是等待回连的时间（45 条反连模板 × 等待窗口）。
 想压回来：
 
 ```bash
@@ -1058,6 +1179,42 @@ go tool cover -func=coverage.out | tail -1
 | PoC 语料 2 条表达式编译失败 | 上游模板引号写错（`panel-detect`），运行期该规则判失败、不命中；`go test ./pkg/poc -run TestCompileCorpus` 可复现 |
 | `pkg/grdp` / `pkg/smb` / `pkg/gosnmp` 为 vendor 代码 | 只做了拨号钩子与 ctx 取消改造，未跟随上游重构；静态检查告警（约 150 条，含 17 条 SA4011）保留在 vendor 包内，CI 只对第一方代码做 staticcheck |
 | `gopkg.in/mgo.v2` 未替换 | MongoDB 插件仍用已停更的 mgo.v2；换官方 driver 要重写 SCRAM 认证路径，列为后续项 |
+
+## 版本与更新
+
+当前版本 **v2.3.5**。版本号只有一个来源：`internal/version/version.go`，`-version`、启动横幅、
+HTML/SARIF 报告里的版本字段都读它——不存在"文档写 2.x、二进制是 2.y"的情况，
+`internal/version` 的测试会校验 README 徽标与 CHANGELOG 最新条目的版本号与它一致。
+
+| 项 | 当前值 |
+|---|---|
+| 版本 | `v2.3.5`（`./lscan -version`） |
+| 更新记录 | [CHANGELOG.md](CHANGELOG.md) |
+| PoC 语料 | 1,698 个模板文件，默认加载 1,654 条（见「内置语料」） |
+| 插件 | `-modules` 列出 47 条 = 45 个内置（含 `poc`）+ 2 个外部工具插件示例 |
+| Web 技术指纹 | 16,425 条（afrog rules + wappalyzer） |
+
+v2.3.5 修的是「停下来之后还会骗人」的那一类（细节见 CHANGELOG）：
+
+1. **中止仍报「扫描完成」+ rc=0**：`-gt` 到点/`Ctrl-C` 后日志写「扫描完成：命中 0 条」，
+   实测 65536 个探测只跑了 127 个——现在逐阶段说明「被中止」，收尾写「扫描中止（结果不完整）」，
+   退出码 `3`，控制台记「已停止」而不是「失败」；
+2. `/api/pocs?page=<大数>` 的 `page*size` 整数溢出成负数 → `slice bounds out of range` panic，
+   现在两头都夹取（负数页码按第 0 页处理）；
+3. 目标持续限流时 worker 退避后无限重试同一批凭据（不给 `-gt` 就再也不结束），
+   现在按「凭据数 × 3 + 64」封顶；
+4. 控制台补齐 `ReadTimeout` / `WriteTimeout` / `IdleTimeout`（原来只有 `ReadHeaderTimeout`，
+   `-web-addr 0.0.0.0` 时可被慢连接拖住）；
+5. 台账「复制命令」按 POSIX shell 转义参数（目标串里带 `'` 时过去会提前闭合引号）。
+
+v2.3.4 修复的四个「会拿到错结果」的问题（仍在回归里）：
+
+1. 弱口令字典被熔断截断到「并发 × 5」——认证失败被当成网络错误，200 条字典只试 40 条；
+2. `-u` 的路径被丢弃，PoC 全打在站点根（子目录部署的业务系统静默 0 命中）；
+3. 模板表达式里出现 `||` 字面量时首规则命中即判命中（任意 200 页面误报）；
+4. 结果合并就地改共享 map，`-race` 可复现的数据竞争。
+
+---
 
 ## 致谢与许可
 

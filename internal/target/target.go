@@ -27,15 +27,43 @@ type Set struct {
 	// 引擎在端口阶段据此做逐主机约束（表里的主机只扫自己的端口，其余主机扫全局 Ports），
 	// 所以这些端口不会并入 Ports——否则 10.0.0.5:8080 会让全网段都去扫 8080。
 	HostPorts map[string][]int
+
+	// exclude 本次生效的排除集合（供调用方回显"排除了多少"）
+	exclude *ExcludeSet
+	// ExcludedHosts 被排除规则挡掉的主机数（用于启动日志）
+	ExcludedHosts int
+	// ExcludedPorts 被 -ep 排除掉的端口
+	ExcludedPorts []int
+	// Warnings 解析阶段发现的"能跑但明显可疑"的输入（如 999.0.0.1 被当域名）。
+	// 目标解析不返回错误——域名本身合法——但用户需要看到它被当成了什么。
+	Warnings []string
 }
+
+// Exclude 返回本次生效的排除集合（只读，可能为 nil）
+func (s *Set) Exclude() *ExcludeSet { return s.exclude }
 
 // Build 解析配置生成目标集合
 func Build(cfg *config.Config) (*Set, error) {
 	s := &Set{HostPorts: make(map[string][]int)}
+
+	// 排除集合在解析目标之前建好：目标是"先展开再过滤"，
+	// 展开一个 /16 得到 6.5 万台主机再砍掉一半，白算还占内存；这里在 addHost
+	// 入口就挡掉，被排除的主机永远不会进 s.Hosts。
+	ex, err := BuildExclude(cfg.ExcludeHosts, cfg.ExcludeHostsFile)
+	if err != nil {
+		return nil, err
+	}
+	s.exclude = ex
+	excluded := 0
+
 	seenHost := make(map[string]struct{})
 	addHost := func(h string) {
 		h = strings.TrimSpace(h)
 		if h == "" {
+			return
+		}
+		if ex.Match(h) {
+			excluded++
 			return
 		}
 		if _, ok := seenHost[h]; ok {
@@ -114,6 +142,60 @@ func Build(cfg *config.Config) (*Set, error) {
 	// 注意：host:port 里的端口不并进全局端口表，由引擎按主机单独应用
 	// （见 engine.hostPortOverrides），避免"一个主机的端口扩散到全网段"。
 	s.Ports = dedupeInts(ports)
+
+	// 排除端口：在端口表定稿之后统一砍。
+	// 放在这里而不是各分支里，是为了让 -p / -pf / -apon / 默认端口表
+	// 四种来源的行为完全一致（-ep 22 对任何一种都要生效）。
+	if len(cfg.ExcludePorts) > 0 {
+		drop := make(map[int]struct{}, len(cfg.ExcludePorts))
+		for _, p := range cfg.ExcludePorts {
+			drop[p] = struct{}{}
+		}
+		kept := make([]int, 0, len(s.Ports))
+		for _, p := range s.Ports {
+			if _, ok := drop[p]; ok {
+				continue
+			}
+			kept = append(kept, p)
+		}
+		s.ExcludedPorts = append(s.ExcludedPorts, cfg.ExcludePorts...)
+		s.Ports = kept
+	}
+
+	// 逐主机端口表也要过一遍 -ep，否则 host:port 写法会绕过排除规则
+	// （用户写了 -ep 8080，目标文件里一行 10.0.0.5:8080 仍然会去扫它）。
+	if len(s.HostPorts) > 0 {
+		for h, ps := range s.HostPorts {
+			if ex.Match(h) {
+				delete(s.HostPorts, h)
+				continue
+			}
+			if len(cfg.ExcludePorts) == 0 {
+				continue
+			}
+			drop := make(map[int]struct{}, len(cfg.ExcludePorts))
+			for _, p := range cfg.ExcludePorts {
+				drop[p] = struct{}{}
+			}
+			kept := make([]int, 0, len(ps))
+			for _, p := range ps {
+				if _, ok := drop[p]; ok {
+					continue
+				}
+				kept = append(kept, p)
+			}
+			s.HostPorts[h] = kept
+		}
+	}
+
+	s.ExcludedHosts = excluded
+	// "像 IPv4 却不是 IPv4"（999.0.0.1、10.0.0.256）只会被当域名去解析，
+	// 结果必然是 0 存活；这种笔误在 -eh 里是硬报错的，目标侧至少要说一声。
+	for _, h := range s.Hosts {
+		if looksIPv4Literal(h) && net.ParseIP(h) == nil {
+			s.Warnings = append(s.Warnings, fmt.Sprintf("目标 %q 不是合法 IP，已按域名处理（若写错了，扫描会 0 存活）", h))
+		}
+	}
 	return s, nil
 }
 

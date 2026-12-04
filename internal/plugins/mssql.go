@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"time"
 
 	mssql "github.com/microsoft/go-mssqldb"
 	"github.com/microsoft/go-mssqldb/msdsn"
@@ -50,16 +51,7 @@ func (mssqlPlugin) Run(c *plugin.Context) error {
 func mssqlAuth(ctx context.Context, c *plugin.Context, user, pass string) (bool, map[string]any, error) {
 	timeout := dbAuthTimeout(c)
 
-	connector := mssql.NewConnectorConfig(msdsn.Config{
-		Host:        c.Target.Host,
-		Port:        uint64(c.Target.Port),
-		User:        user,
-		Password:    pass,
-		Database:    "master",
-		Encryption:  msdsn.EncryptionOff,
-		DialTimeout: timeout,
-		ConnTimeout: timeout,
-	})
+	connector := mssql.NewConnectorConfig(mssqlConfig(c.Target.Host, c.Target.Port, user, pass, timeout))
 	// Connector.Dialer 接受 DialContext(ctx, network, addr) 签名，netx.Dialer 正好实现它
 	connector.Dialer = c.Dialer
 
@@ -75,6 +67,26 @@ func mssqlAuth(ctx context.Context, c *plugin.Context, user, pass string) (bool,
 		return false, nil, err
 	}
 	return true, map[string]any{"user": user, "pass": pass, "db": "master"}, nil
+}
+
+// mssqlConfig 构造驱动配置。
+//
+// Protocols 必须显式给：go-mssqldb 的 msdsn.Config 只在「解析连接串」那条路径上
+// 补默认协议，直接构造结构体时 Protocols 是空的，dialConnection() 的协议循环
+// 一次都不执行、返回 (nil, nil)，随后 newTimeoutConn(nil) 在第一次 Write 时
+// 空指针崩溃（整进程 SIGSEGV）。之前 -m mssql 打非 MSSQL 端口就是栽在这里。
+func mssqlConfig(host string, port int, user, pass string, timeout time.Duration) msdsn.Config {
+	return msdsn.Config{
+		Host:        host,
+		Port:        uint64(port),
+		User:        user,
+		Password:    pass,
+		Database:    "master",
+		Encryption:  msdsn.EncryptionOff,
+		DialTimeout: timeout,
+		ConnTimeout: timeout,
+		Protocols:   []string{"tcp"},
+	}
 }
 
 func init() { plugin.Register(mssqlPlugin{}) }

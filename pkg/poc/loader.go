@@ -127,6 +127,11 @@ type Collection struct {
 	Pocs    []*Poc
 	Skipped []Skip
 	Files   int
+	// Filtered 被 -pocsev/-poctag/-pockw 过滤掉的条数。
+	// 单列一个计数而不是塞进 Skipped：1654 条模板按级别过滤会"跳过"上千条，
+	// 逐条记进 Skipped 既占内存又会把 ReasonSummary 刷成一堆噪音；
+	// 但过滤到 0 条时必须能说清"是过滤条件把模板全排除了"。
+	Filtered int
 }
 
 // Count 已加载模板数
@@ -242,6 +247,7 @@ func LoadPath(path string, opt LoadOptions) (*Collection, error) {
 		// 再套过滤条件，避免过滤器改变去重结果。
 		seen[p.ID] = f
 		if !matchFilter(p, opt) {
+			col.Filtered++
 			continue
 		}
 		p.File = f
@@ -308,7 +314,18 @@ func ParseFile(path string) (*Poc, error) {
 }
 
 // Parse 从字节流解析模板。
+//
+// 支持三种格式，按结构自动识别（不看文件名后缀）：
+//   - Lscan / xray v2（有 rules）；
+//   - afrog（结构与 xray 接近，rules+expression，走同一条路径）；
+//   - nuclei（有 http/requests 段、没有 rules），由 nuclei.go 适配。
 func Parse(data []byte, file string) (*Poc, error) {
+	// nuclei 判定要放在 xray 解析之前：nuclei 模板同样有 id/info，
+	// 先按 xray 解析会得到"有 id 但没有 rules"的结果，报出来的错误对用户毫无意义。
+	if isNucleiTemplate(data) {
+		return convertNuclei(data, file)
+	}
+
 	var rp rawPoc
 	if err := yaml.Unmarshal(data, &rp); err != nil {
 		return nil, err

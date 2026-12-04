@@ -39,3 +39,27 @@ func TestCommandHidesInternalOutputFlags(t *testing.T) {
 		t.Fatalf("命令缺少应有的参数: %s", cmd)
 	}
 }
+
+// TestLogoutRevokesBearerToken 退出登录后，同一枚 Bearer token 必须立即失效。
+func TestLogoutRevokesBearerToken(t *testing.T) {
+	srv, _ := newTestServer(t)
+	tok := tokenOf(t, srv)
+
+	call := func(method, path string) int {
+		req := httptest.NewRequest(method, path, nil)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	if code := call("GET", "/api/overview"); code != 200 {
+		t.Fatalf("登录后 overview 应为 200，实际 %d", code)
+	}
+	if code := call("POST", "/api/logout"); code != 200 {
+		t.Fatalf("logout 应为 200，实际 %d", code)
+	}
+	if code := call("GET", "/api/overview"); code != 401 {
+		t.Fatalf("登出后同一 token 应 401，实际 %d", code)
+	}
+}

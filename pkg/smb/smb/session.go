@@ -45,6 +45,11 @@ type Options struct {
 	// DialFunc 可选：注入拨号函数（走调用方的 Dialer，支持 socks5 / 全局限速 / 自定义超时）。
 	// 为 nil 时使用库自带的 net.Dial + 5s 超时，保持与原库行为一致。
 	DialFunc func(addr string) (net.Conn, error)
+
+	// Timeout 单次握手（Negotiate + SessionSetup）的总超时。
+	// 0 表示沿用 5s 默认值。没有它时，对"端口开着但不是 SMB"的目标会一直
+	// 阻塞在第一次读包上：爆破循环无法推进，插件看起来像卡死。
+	Timeout time.Duration
 }
 
 func validateOptions(opt Options) error {
@@ -73,6 +78,12 @@ func NewSession(opt Options, debug bool) (s *Session, err error) {
 	if err != nil {
 		return
 	}
+	// 握手/认证阶段的读包必须有上界：对端不回 SMB 报文时不能无限等。
+	handshakeTimeout := opt.Timeout
+	if handshakeTimeout <= 0 {
+		handshakeTimeout = 5 * time.Second
+	}
+	_ = conn.SetDeadline(time.Now().Add(handshakeTimeout))
 
 	s = &Session{
 		IsSigningRequired: false,

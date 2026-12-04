@@ -561,18 +561,15 @@ func (r *runner) render(s string) string {
 }
 
 func (r *runner) run(ctx context.Context) *Outcome {
-	// 纯 && / 纯 || 的模板级表达式可以短路，省掉后续请求
-	mode := ""
-	if strings.TrimSpace(r.poc.Expression) != "" {
-		hasOr := strings.Contains(r.poc.Expression, "||")
-		hasAnd := strings.Contains(r.poc.Expression, "&&")
-		switch {
-		case hasAnd && !hasOr:
-			mode = "first_mismatch"
-		case hasOr && !hasAnd:
-			mode = "first_match"
-		}
-	}
+	// 纯 && / 纯 || 的模板级表达式可以短路，省掉后续请求。
+	//
+	// 但"纯"必须按语法结构判断，不能看子串：早先用 strings.Contains 判，
+	// 只要表达式文本里出现 "||"（哪怕只写在正则/字符串字面量里，
+	// 如 response.body.bcontains(b"a||b")）就被当成 first_match，
+	// 于是第一条规则一旦 matched 就直接判命中，表达式根本不求值——
+	// 任意 200 页面都会报 high。现在只对 "r0() || r1()" 这种纯规则链短路，
+	// 其它一律完整求值。
+	mode := shortCircuitMode(r.poc.Expression)
 
 	for _, rule := range r.poc.Rules {
 		if ctx.Err() != nil {
@@ -596,9 +593,12 @@ func (r *runner) run(ctx context.Context) *Outcome {
 			return r.out
 		}
 		if rule.StopIfMatch && matched {
-			r.applyExtractors(r.poc.Extractors)
-			r.out.Hit = true
-			return r.out
+			// stop_if_match 只表示"不再跑后续规则"，不等价于"整条模板命中"：
+			// 模板级 expression 仍是唯一的判定口径。早先这里直接 return Hit=true，
+			// 让 expression 里对前置规则（如 r0() 的存在性确认）的引用彻底失效，
+			// 结果就是 shiro-key 这类"先确认是不是 Shiro、再爆破 key"的模板
+			// 在任意 200 站点上误报。
+			break
 		}
 		if mode == "first_mismatch" && !matched {
 			r.out.Hit = false

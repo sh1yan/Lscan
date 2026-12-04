@@ -25,13 +25,7 @@ func (e *Engine) stageSurvival(ctx context.Context, hosts []string) []string {
 		mu      sync.Mutex
 		counter int
 	)
-	opt := netx.SurvivalOptions{
-		Threads:     e.cfg.PortThreads,
-		Timeout:     e.cfg.Timeout,
-		FallbackTCP: true,
-		Logf:        e.log.Warning,
-	}
-	alive := e.dialer.SurvivalScan(ctx, hosts, opt, func(h string) {
+	alive := e.dialer.SurvivalScan(ctx, hosts, survivalOpts(e, e.cfg.PortThreads, e.cfg.Timeout), func(h string) {
 		mu.Lock()
 		counter++
 		n := counter
@@ -40,6 +34,20 @@ func (e *Engine) stageSurvival(ctx context.Context, hosts []string) []string {
 	})
 	e.log.Info("存活探测完成：%d/%d，耗时 %s", len(alive), len(hosts), time.Since(start).Round(time.Millisecond))
 	return alive
+}
+
+// survivalOpts 组装存活探测参数。
+//
+// -ntp 只关掉 TCP 兜底：ICMP 被防火墙拦掉的环境里，TCP 兜底是唯一能发现
+// 存活主机的路径，但它的代价是每个目标多打 8 次 connect——在客户明确要求
+// "别碰这些端口"或"只信 ICMP"的场景下需要能关。
+func survivalOpts(e *Engine, threads int, timeout time.Duration) netx.SurvivalOptions {
+	return netx.SurvivalOptions{
+		Threads:     threads,
+		Timeout:     timeout,
+		FallbackTCP: !e.cfg.NoTCPProbe,
+		Logf:        e.log.Warning,
+	}
 }
 
 // hostPortOverrides 把 target.Set.HostPorts（-hf 里的 host:port 写法）翻译成
@@ -138,7 +146,9 @@ func (e *Engine) stagePortScan(ctx context.Context, hosts []string, ports []int,
 			if !e.cfg.ReportStates || st == netx.StateOpen {
 				return
 			}
-			e.log.Debug("%s %s", net.JoinHostPort(host, fmt.Sprint(port)), st)
+			// -states 是用户显式要求"逐条看判定"的开关，必须默认可见：
+			// 早先这里走 Debug，-logl 3 下一条都不打，等于开关不存在。
+			e.log.Info("%s %s", net.JoinHostPort(host, fmt.Sprint(port)), st)
 		},
 	}
 	res, err := e.dialer.ScanPortsStates(ctx, hosts, ports, opt, func(host string, port int) {
@@ -158,9 +168,16 @@ func (e *Engine) stagePortScan(ctx context.Context, hosts []string, ports []int,
 	if elapsed > 0 && res.Probes > 0 {
 		rate = int(float64(res.Probes) / elapsed.Seconds())
 	}
-	e.log.Info("端口扫描完成：开放 %d 个（closed=%d filtered=%d unknown=%d），耗时 %s，有效速率 %d/s，档位 %s",
-		countPorts(res.Open), res.Counts[netx.StateClosed], res.Counts[netx.StateFiltered],
-		res.Counts[netx.StateUnknown], elapsed.Round(time.Millisecond), rate, res.Profile.Class)
+	// 被中止时不许写「端口扫描完成」：下面这些数字只覆盖已探过的部分，
+	// 如实说是"部分结果"，否则日志读者会把 127/65536 当全量。
+	if err := ctx.Err(); err != nil {
+		e.log.Warning("端口扫描被中止（%s）：已探测 %d/%d 个，open=%d（以下为部分结果）",
+			abortReason(err), res.Probes, total, countPorts(res.Open))
+	} else {
+		e.log.Info("端口扫描完成：开放 %d 个（closed=%d filtered=%d unknown=%d），耗时 %s，有效速率 %d/s，档位 %s",
+			countPorts(res.Open), res.Counts[netx.StateClosed], res.Counts[netx.StateFiltered],
+			res.Counts[netx.StateUnknown], elapsed.Round(time.Millisecond), rate, res.Profile.Class)
+	}
 
 	// 拥塞控制真的调过速率时给出最终值；扫描结束已恢复用户配置，避免拖慢后续阶段。
 	if res.FinalRate > 0 && res.FinalRate != res.Profile.Rate {
@@ -226,10 +243,11 @@ func normalizeURL(raw string) string {
 // runSingle 单插件/单阶段模式（-m）
 func (e *Engine) runSingle(ctx context.Context, set *target.Set) error {
 	var (
-		wantSurvival bool
-		wantPortscan bool
-		wantPOC      bool
-		plugs        []plugin.Plugin
+		wantSurvival    bool
+		wantPortscan    bool
+		wantPOC         bool
+		wantFingerprint bool
+		plugs           []plugin.Plugin
 	)
 	for _, name := range strings.Split(e.cfg.Module, ",") {
 		name = strings.TrimSpace(name)
@@ -240,6 +258,13 @@ func (e *Engine) runSingle(ctx context.Context, set *target.Set) error {
 			wantSurvival = true
 			continue
 		case "portscan":
+			wantPortscan = true
+			continue
+		case "fingerprint", "service":
+			// 服务指纹是阶段而不是插件（结果里 plugin=fingerprint），
+			// -m 里认这个名字，否则用户照着结果名写会得到"未知插件"。
+			// 指纹要先有开放端口，所以顺带把端口阶段一起打开。
+			wantFingerprint = true
 			wantPortscan = true
 			continue
 		}
@@ -351,10 +376,36 @@ func (e *Engine) runSingle(ctx context.Context, set *target.Set) error {
 		wg.Wait()
 	}
 
+	// 服务指纹阶段：端口扫描完成后，对没有专属插件认领的端口做一次 banner 识别。
+	// 放在 plugs 之后，避免和"未知端口交给 webtitle"的路由抢同一次探测预算。
+	if wantFingerprint && len(openMap) > 0 {
+		e.runFingerprintStage(ctx, openMap)
+	}
+
 	if wantPOC {
 		e.stagePOC(ctx, set.URLs, openMap)
 	}
 	return nil
+}
+
+// runFingerprintStage 对开放端口做服务指纹探测（-m fingerprint 用）。
+// probeService 内部已经处理了 -nosp、单机预算与并发阀门，这里只负责遍历。
+func (e *Engine) runFingerprintStage(ctx context.Context, openMap map[string][]int) {
+	if e.cfg.NoServiceProbe {
+		e.log.Warning("-nosp 已关闭服务指纹，-m fingerprint 不会产生结果")
+		return
+	}
+	n := 0
+	for host, ports := range openMap {
+		for _, port := range ports {
+			if e.probeService(ctx, host, port) != nil {
+				n++
+			}
+		}
+	}
+	if n == 0 {
+		e.log.Info("服务指纹阶段：%d 个开放端口未识别出服务", countPorts(openMap))
+	}
 }
 
 // filterWebPorts 从端口列表里挑出常见 Web 端口；结果为空时回落到默认 web 端口表。
@@ -413,4 +464,24 @@ func mergePorts(a, b []int) []int {
 	out = append(out, a[i:]...)
 	out = append(out, b[j:]...)
 	return out
+}
+
+// filterURLs 规范并过滤 URL：只保留 http/https（无 scheme 的补 http://）。
+// 返回 (可用, 被丢弃)。
+func filterURLs(raw []string) (good, bad []string) {
+	for _, u := range raw {
+		s := normalizeURL(u)
+		parsed, err := url.Parse(s)
+		if err != nil || parsed.Host == "" {
+			bad = append(bad, u)
+			continue
+		}
+		switch strings.ToLower(parsed.Scheme) {
+		case "http", "https":
+			good = append(good, s)
+		default:
+			bad = append(bad, u)
+		}
+	}
+	return good, bad
 }

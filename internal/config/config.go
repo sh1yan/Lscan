@@ -7,11 +7,16 @@
 package config
 
 import (
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -52,6 +57,11 @@ type Config struct {
 	URL      string
 	URLFile  string
 
+	// 目标/端口排除
+	ExcludeHosts     []string // -eh 排除主机（IP/CIDR/区间，逗号分隔）
+	ExcludeHostsFile string   // -ehf 排除主机文件
+	ExcludePorts     []int    // -ep 排除端口
+
 	// 模式
 	Mode       Mode
 	InfoScan   bool     // -ifms
@@ -59,6 +69,16 @@ type Config struct {
 	Module     string   // -m
 	NoModules  []string // -nm
 	ShowModule bool     // -modules
+
+	// 阶段开关（只做一半的扫描：摸底/只测绘不打）
+	AliveOnly     bool // -ao 仅存活探测
+	NoBrute       bool // -nobr 禁用全部口令类插件
+	NoTCPProbe    bool // -ntp 存活探测禁用 TCP 补充探测
+	NoSubnetProbe bool // -nsp 禁用子网预筛
+
+	// 全局超时（0 = 不限）。与逐个插件的 -vuln-budget 是两层不同的预算：
+	// 单插件预算防"一条模板卡死"，全局超时防"整轮扫描没有上界"。
+	GlobalTimeout time.Duration // -gt
 
 	// 性能/网络
 	PortThreads  int           // -tps 端口扫描并发
@@ -92,22 +112,65 @@ type Config struct {
 	OutputFile string // -o 文本报告
 	JSONFile   string // -json JSONL 结果
 	LogLevel   int    // -logl
+	// NDJSON 把命中按扁平 NDJSON 打到 stdout，供 agent / jq 管道消费。
+	// 与 -json 的区别：-json 是 Result 原样编码（Data 嵌套），-ndjson 是一层扁平结构。
+	NDJSON bool // -ndjson
+	// FlushEvery 每多少条结果 flush 一次落盘（默认 1 = 每条）。
+	// 扫了 8 小时被 OOM killer 干掉、txt 里一条结果都没有，是最伤的失败模式。
+	FlushEvery int // -flush
 
 	// 凭据
 	Users     []string
 	UserFiles []string
 	Passwords []string
 	PassFiles []string
+	// PassTemplates 含 {user} 占位符的密码模板。由 engine 在加载字典时从 Passwords
+	// 里摘出来，爆破引擎按每个插件自己的账号列表渲染成 <user>123 / <user>@2019 这类变体。
+	PassTemplates []string
+	// UserPassFile -upf 用户:密码对文件。给了它就不再跑笛卡尔积：
+	// 这里面的每一行都是"已知可能有效"的凭据，混着字典一起打只会
+	// 触发账号锁定。语义对齐 fscan 的 -upf。
+	UserPassFile string
+	// UserPassPairs 解析后的 (user, pass) 对（由 engine 加载字典时填充）
+	UserPassPairs [][2]string
+	// HashFile / HashValue NTLM hash（SMB/WMI pass-the-hash）
+	HashFile  string // -hashf
+	HashValue string // -hash
+	// Hashes 解析后的 32 位 NTLM hash 列表
+	Hashes []string
+	// SSHKeyPath SSH 私钥文件路径
+	SSHKeyPath string // -sshkey
+	// Domain 域（SMB/LDAP 认证使用）
+	Domain string // -domain
 
 	// 网络代理
 	Socks5    string // -socks5
 	HTTPProxy string // -proxy
+	// Iface 绑定本地出口 IP（多网卡/多 VPN 场景必须，否则可能走错出口）
+	Iface string // -iface
+
+	// Web 请求全局覆盖
+	UserAgent   string // -ua 自定义 User-Agent
+	Cookie      string // -cookie 全局 Cookie（带认证的 PoC 需要）
+	MaxRedirect int    // -max-redirect 最大重定向次数（0 = 用库默认）
 
 	// 漏洞利用
 	Shellcode string // -sc MS17-010 shellcode
 
+	// Redis 利用链（默认全关，只有显式给参数才动手）
+	RedisFile         string // -redis-file 本地公钥文件路径（写 ~/.ssh/authorized_keys）
+	RedisShell        string // -redis-shell 写 webshell 的绝对路径
+	RedisWritePath    string // -redis-write-path 任意文件写入的目标路径
+	RedisWriteContent string // -redis-write-content 写入内容
+	RedisWriteFile    string // -redis-write-file 从本地文件读内容写入
+	NoRedisExploit    bool   // -noredis 只检测未授权，不做利用
+
 	// PluginDir 外部工具插件目录（YAML 清单），为空则不加载
 	PluginDir string
+	// PluginDirExplicit 用户是否显式写了 -plugdir。
+	// 默认值指向 ./plugins，换个目录跑扫描时它通常不存在——静默跳过是对的；
+	// 但用户显式指定了目录却不存在，就必须告警，否则"外部插件没加载"无迹可寻。
+	PluginDirExplicit bool
 
 	// PoC 模板
 	PocPath     string   // -poc 指定文件或目录（独占语义）
@@ -169,8 +232,16 @@ type Config struct {
 	Legacy LegacyFlags
 }
 
-// durationValue 兼容老版本 `-time 3`（纯秒数）与 `-time 3s` 两种写法
-type durationValue struct{ d *time.Duration }
+// durationValue 兼容老版本 `-time 3`（纯秒数）与 `-time 3s` 两种写法。
+//
+// Set 故意不返回错误：flag 包一旦拿到错误，会自己打一行 "invalid value …"
+// 并调用一次 fs.Usage，调用方再打一次 "参数错误" + 用法，于是同一个错误在
+// stderr 里出现两遍、帮助打印两遍（语义其实只有一条）。
+// 这里把解析失败记在 err 里，交给 validateExplicit 统一报一条干净的错误。
+type durationValue struct {
+	d   *time.Duration
+	err *error
+}
 
 func (v durationValue) String() string {
 	if v.d == nil {
@@ -179,29 +250,44 @@ func (v durationValue) String() string {
 	return v.d.String()
 }
 
+func (v durationValue) fail(err error) error {
+	if v.err != nil {
+		*v.err = err
+	}
+	return nil
+}
+
 func (v durationValue) Set(s string) error {
+	if v.err != nil {
+		*v.err = nil
+	}
 	s = strings.TrimSpace(s)
 	if s == "" {
-		return nil
+		// 显式给了空值（-time= / -time ""）不能静默当默认值用：用户以为改了，
+		// 实际还是 2s，属于"看不出参数有没有生效"的典型。
+		return v.fail(fmt.Errorf("不能为空（示例：3 或 3s 或 500ms）"))
 	}
 	if sec, err := strconv.Atoi(s); err == nil {
 		if sec < 0 {
-			return fmt.Errorf("超时不能为负: %s", s)
+			return v.fail(fmt.Errorf("超时不能为负: %s", s))
 		}
-		*v.d = time.Duration(sec) * time.Second
+		if v.d != nil {
+			*v.d = time.Duration(sec) * time.Second
+		}
 		return nil
 	}
 	d, err := time.ParseDuration(s)
 	if err != nil {
-		return fmt.Errorf("无法解析时长 %q（示例：3 或 3s 或 500ms）", s)
+		return v.fail(fmt.Errorf("无法解析时长 %q（示例：3 或 3s 或 500ms）", s))
 	}
-	*v.d = d
+	if v.d != nil {
+		*v.d = d
+	}
 	return nil
 }
 
 // LegacyFlags 老版本遗留参数：继续接受，避免既有脚本报错
 type LegacyFlags struct {
-	Cookie  string
 	PocName string
 	DnsLog  bool
 	PocFull bool
@@ -259,38 +345,54 @@ func splitInterspersed(fs *flag.FlagSet, args []string) (flags, positional []str
 	return flags, positional
 }
 
-// Parse 解析命令行参数。args 不包含程序名。
-func Parse(args []string) (*Config, error) {
-	cfg := &Config{
-		PortThreads:  1000,
-		BruteThreads: 8,
-		WebThreads:   200,
-		Timeout:      2 * time.Second,
-		WebTimeout:   3 * time.Second,
-		Retries:      1,
-		LinkProfile:  "auto",
-		FPAssets:     10,
-		OOBWait:      3 * time.Second,
-		VulnBudget:   10 * time.Minute,
-		OOBAuto:      true,
-		LogLevel:     3,
-		OutputFile:   "outcome.txt",
-		DBPath:       "lscan.db",
-		WebAddr:      "127.0.0.1:8899",
-	}
+// flagState 保存"注册在 FlagSet 上、解析后才读"的中间变量。
+//
+// 单独拎出来是为了让注册逻辑可以被测试直接调用：用法文本的覆盖检查要遍历
+// 真实注册的 flag 名单。早先的检查是一份手写白名单，-plugdir 注册了却没人
+// 发现 -h 里没写。
+type flagState struct {
+	excludeHosts string
+	excludePorts string
 
+	users     string
+	userFiles string
+	passes    string
+	passFiles string
+	noMods    string
+
+	pocSev  string
+	pocTags string
+
+	// 每个时长参数一个错误槽：解析失败不通过 flag 包往上抛（那会连带打印用法），
+	// 而是记下来，统一由 validateExplicit 按声明顺序报一条。
+	durErrTime, durErrWeb, durErrGT, durErrOOB, durErrVuln error
+}
+
+// newFlagSet 注册全部命令行参数，返回 FlagSet 与解析期中间变量。
+//
+// 注意 fs 的输出被丢弃、Usage 是空实现：flag 包在解析失败时会自己打印错误并
+// 调用一次 Usage，而 main 已经统一打印「参数错误: …」+ 一份用法，两边都打就是
+// 248 行（同一段错误 + 124 行用法出现两遍）。
+func newFlagSet(cfg *Config) (*flag.FlagSet, *flagState) {
 	fs := flag.NewFlagSet("lscan", flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	fs.Usage = func() { fmt.Fprint(os.Stderr, UsageText()) }
+	fs.SetOutput(io.Discard)
+	fs.Usage = func() {}
+
+	st := &flagState{}
 
 	// 目标
-	fs.StringVar(&cfg.Host, "h", "", "扫描目标：192.168.1.1 | 192.168.1.1-255 | 192.168.1.0/24 | a.com")
+	fs.StringVar(&cfg.Host, "h", "", "扫描目标：192.168.1.1 | 192.168.1.1-255 | 192.168.1.0/24 | a.com（host:port 会扫默认端口表 + 该端口；只扫单个端口请用 -p）")
 	fs.StringVar(&cfg.Host, "host", "", "同 -h")
 	fs.StringVar(&cfg.HostFile, "hf", "", "目标文件（每行一个 IP/CIDR/host:port；带端口的行只扫该端口）")
 	fs.StringVar(&cfg.Port, "p", "", "端口：22 | 1-65535 | 22,80,3306")
 	fs.StringVar(&cfg.PortFile, "pf", "", "端口文件")
 	fs.StringVar(&cfg.URL, "u", "", "URL 列表，逗号分隔（web 插件用）")
 	fs.StringVar(&cfg.URLFile, "uf", "", "URL 文件")
+
+	// 排除
+	fs.StringVar(&st.excludeHosts, "eh", "", "排除主机：IP/CIDR/区间，逗号分隔（如 10.0.0.1,10.0.1.0/24）")
+	fs.StringVar(&cfg.ExcludeHostsFile, "ehf", "", "排除主机文件（每行一个 IP/CIDR/区间）")
+	fs.StringVar(&st.excludePorts, "ep", "", "排除端口：22,80,8000-8010")
 
 	// 模式
 	fs.StringVar(&cfg.Module, "m", "", "只运行指定插件（逗号分隔），如 -m ssh,redis；-modules 查看全部")
@@ -303,8 +405,8 @@ func Parse(args []string) (*Config, error) {
 	fs.IntVar(&cfg.PortThreads, "tps", cfg.PortThreads, "端口扫描并发数")
 	fs.IntVar(&cfg.BruteThreads, "t", cfg.BruteThreads, "口令爆破单目标并发数")
 	fs.IntVar(&cfg.WebThreads, "wt", cfg.WebThreads, "web 插件并发数")
-	fs.Var(durationValue{&cfg.Timeout}, "time", "TCP 连接超时，支持 3（秒）或 2s/500ms")
-	fs.Var(durationValue{&cfg.WebTimeout}, "wto", "web 请求超时，支持 3（秒）或 2s/500ms")
+	fs.Var(durationValue{&cfg.Timeout, &st.durErrTime}, "time", "TCP 连接超时，支持 3（秒）或 2s/500ms")
+	fs.Var(durationValue{&cfg.WebTimeout, &st.durErrWeb}, "wto", "web 请求超时，支持 3（秒）或 2s/500ms")
 	fs.IntVar(&cfg.Retries, "retry", cfg.Retries, "超时端口重试次数")
 	fs.IntVar(&cfg.Rate, "rate", 0, "全局每秒请求上限（0 表示不限速）")
 
@@ -318,26 +420,51 @@ func Parse(args []string) (*Config, error) {
 	fs.BoolVar(&cfg.AllPorts, "apon", false, "全端口 1-65535 扫描")
 	fs.BoolVar(&cfg.NoProbe, "np", false, "跳过主机存活探测")
 	fs.BoolVar(&cfg.NoColor, "no-color", false, "关闭彩色输出")
-	fs.BoolVar(&cfg.Quiet, "q", false, "静默模式：只输出命中结果")
+	fs.BoolVar(&cfg.Quiet, "q", false, "静默模式：只输出命中结果（ERROR 仍会输出）")
+	fs.BoolVar(&cfg.AliveOnly, "ao", false, "仅做存活探测（不扫端口、不跑插件）")
+	fs.BoolVar(&cfg.NoBrute, "nobr", false, "禁用全部口令类插件（只做信息收集与未授权/漏洞检测）")
+	fs.BoolVar(&cfg.NoTCPProbe, "ntp", false, "存活探测禁用 TCP 补充探测（只信 ICMP）")
+	fs.BoolVar(&cfg.NoSubnetProbe, "nsp", false, "禁用子网预筛（大网段里逐段探活的优化）")
+	fs.Var(durationValue{&cfg.GlobalTimeout, &st.durErrGT}, "gt", "全局超时，如 3600 或 1h（0 = 不限；到点后中止扫描并写完已有报告）")
 
 	// 输出
 	fs.StringVar(&cfg.OutputFile, "o", cfg.OutputFile, "文本报告路径（默认 outcome.txt）")
 	fs.StringVar(&cfg.JSONFile, "json", "", "JSONL 结果文件路径")
-	fs.IntVar(&cfg.LogLevel, "logl", cfg.LogLevel, "日志等级 0-5（5 最详细）")
+	fs.IntVar(&cfg.LogLevel, "logl", cfg.LogLevel, "日志等级 0-5（5 最详细；ERROR 不受等级限制，始终输出）")
+	fs.BoolVar(&cfg.NDJSON, "ndjson", false, "命中以扁平 NDJSON 打到 stdout（供 agent / jq 消费）")
+	fs.IntVar(&cfg.FlushEvery, "flush", 1, "每多少条结果 flush 落盘（1 = 每条，0 = 只在结束时）")
 
 	// 凭据
-	var users, userFiles, passes, passFiles string
-	fs.StringVar(&users, "user", "", "用户名，逗号分隔")
-	fs.StringVar(&userFiles, "userf", "", "用户名字典文件")
-	fs.StringVar(&passes, "pwd", "", "密码，逗号分隔")
-	fs.StringVar(&passFiles, "pwdf", "", "密码字典文件")
+	fs.StringVar(&st.users, "user", "", "用户名，逗号分隔")
+	fs.StringVar(&st.userFiles, "userf", "", "用户名字典文件")
+	fs.StringVar(&st.passes, "pwd", "", "密码，逗号分隔")
+	fs.StringVar(&st.passFiles, "pwdf", "", "密码字典文件")
+	fs.StringVar(&cfg.UserPassFile, "upf", "", "用户:密码对文件（每行 user:pass）。给了它就不再跑笛卡尔积")
+	fs.StringVar(&cfg.HashFile, "hashf", "", "NTLM hash 文件（SMB/WMI pass-the-hash，每行一个 32 位 hex）")
+	fs.StringVar(&cfg.HashValue, "hash", "", "单个 NTLM hash（32 位 hex，或 LM:NT 形式取 NT 段）")
+	fs.StringVar(&cfg.SSHKeyPath, "sshkey", "", "SSH 私钥文件路径")
+	fs.StringVar(&cfg.Domain, "domain", "", "域（SMB/LDAP 认证使用）")
 
 	// 代理
 	fs.StringVar(&cfg.Socks5, "socks5", "", "socks5 代理，如 socks5://127.0.0.1:1080")
 	fs.StringVar(&cfg.HTTPProxy, "proxy", "", "http 代理，如 http://127.0.0.1:8080")
+	fs.StringVar(&cfg.Iface, "iface", "", "绑定本地出口 IP（多网卡/多 VPN 时指定，如 10.8.0.5）")
+
+	// Web 全局覆盖
+	fs.StringVar(&cfg.UserAgent, "ua", "", "自定义 User-Agent")
+	fs.StringVar(&cfg.Cookie, "cookie", "", "全局 Cookie（带认证的 PoC / 指纹抓取需要）")
+	fs.IntVar(&cfg.MaxRedirect, "max-redirect", 10, "HTTP 最大重定向次数（0 = 不跟随）")
 
 	// 漏洞
 	fs.StringVar(&cfg.Shellcode, "sc", "", "MS17-010 shellcode（bind|add|guest|file:path|hex）")
+
+	// Redis 利用链
+	fs.StringVar(&cfg.RedisFile, "redis-file", "", "Redis 利用：本地公钥文件路径（写入目标 ~/.ssh/authorized_keys）")
+	fs.StringVar(&cfg.RedisShell, "redis-shell", "", "Redis 利用：写 webshell 的绝对路径（如 /var/www/html/shell.php）")
+	fs.StringVar(&cfg.RedisWritePath, "redis-write-path", "", "Redis 利用：任意文件写入的目标路径")
+	fs.StringVar(&cfg.RedisWriteContent, "redis-write-content", "", "Redis 利用：写入内容（配合 -redis-write-path）")
+	fs.StringVar(&cfg.RedisWriteFile, "redis-write-file", "", "Redis 利用：从本地文件读内容写入目标（配合 -redis-write-path）")
+	fs.BoolVar(&cfg.NoRedisExploit, "noredis", false, "Redis 只检测未授权，不做任何写入利用")
 
 	// 外部插件目录
 	fs.StringVar(&cfg.PluginDir, "plugdir", "plugins", "外部工具插件目录（YAML 清单，默认 ./plugins）")
@@ -345,9 +472,8 @@ func Parse(args []string) (*Config, error) {
 	// PoC
 	fs.StringVar(&cfg.PocPath, "poc", "", "PoC 文件或目录（独占，优先于 -pocdir）")
 	fs.StringVar(&cfg.PocDir, "pocdir", "pocs", "PoC 模板目录（默认 ./pocs）")
-	var pocSev, pocTags string
-	fs.StringVar(&pocSev, "pocsev", "", "只跑指定级别，逗号分隔：critical,high,medium,low,info")
-	fs.StringVar(&pocTags, "poctag", "", "只跑带指定标签的模板，逗号分隔")
+	fs.StringVar(&st.pocSev, "pocsev", "", "只跑指定级别，逗号分隔：critical,high,medium,low,info")
+	fs.StringVar(&st.pocTags, "poctag", "", "只跑带指定标签的模板，逗号分隔")
 	fs.StringVar(&cfg.PocKeyword, "pockw", "", "模板关键字过滤（匹配 id/name/tags）")
 	fs.IntVar(&cfg.PocMax, "pocmax", 0, "最多加载多少条模板（0 不限）")
 	fs.IntVar(&cfg.PocThreads, "poct", 8, "单目标内 PoC 并发数")
@@ -370,11 +496,11 @@ func Parse(args []string) (*Config, error) {
 	// OOB 反连
 	fs.StringVar(&cfg.OOBServer, "oob-server", "", "反连平台地址，如 http://10.0.0.5:9999（可用 -oob-listen 在本机起一个）")
 	fs.StringVar(&cfg.OOBListen, "oob-listen", "", "在本进程启动 mock 反连服务，如 0.0.0.0:9999")
-	fs.Var(durationValue{&cfg.OOBWait}, "oob-wait", "反连命中等待时间（默认 3s）")
+	fs.Var(durationValue{&cfg.OOBWait, &st.durErrOOB}, "oob-wait", "反连命中等待时间（默认 3s）")
 	fs.BoolVar(&cfg.OOBAuto, "oob-auto", cfg.OOBAuto, "扫描探测模式（-satt / -m poc）下自动启动本地反连收集器（默认开）")
 	fs.StringVar(&cfg.OOBAdvertise, "oob-advertise", "", "自动模式下写进模板的反连主机/域名（空 = 按目标探测本机出口 IP）")
 	fs.StringVar(&cfg.OOBDNSSuffix, "oob-dns-suffix", "", "反连域名后缀（如 oob.example.com）：配置后 {{oob.DNS}} 渲染为 <token>.<后缀>，供自建权威 DNS 收集器核对")
-	fs.Var(durationValue{&cfg.VulnBudget}, "vuln-budget", "单目标漏洞类插件（含 PoC）执行预算（默认 10m；超出即中止并告警）")
+	fs.Var(durationValue{&cfg.VulnBudget, &st.durErrVuln}, "vuln-budget", "单目标漏洞类插件（含 PoC）执行预算（默认 10m；超出即中止并告警）")
 
 	// 本地台账 / Web 控制台
 	fs.StringVar(&cfg.DBPath, "db", cfg.DBPath, "本地台账 SQLite 文件路径（默认 lscan.db）")
@@ -384,17 +510,40 @@ func Parse(args []string) (*Config, error) {
 	fs.StringVar(&cfg.WebPass, "web-pass", "", "Web 控制台访问密码（空 = 每次启动随机生成并打印在控制台）")
 
 	// 兼容开关
-	fs.StringVar(&cfg.Legacy.Cookie, "cookie", "", "（兼容保留）")
 	fs.StringVar(&cfg.Legacy.PocName, "pocname", "", "（兼容保留）")
 	fs.BoolVar(&cfg.Legacy.DnsLog, "dns", false, "（兼容保留）")
 	fs.BoolVar(&cfg.Legacy.PocFull, "full", false, "（兼容保留）")
 	fs.BoolVar(&cfg.Legacy.NoPoc, "nopoc", false, "（兼容保留）")
 
-	var noMods string
-	fs.StringVar(&noMods, "nm", "", "排除的插件名，逗号分隔，如 -nm ssh,rdp")
+	fs.StringVar(&st.noMods, "nm", "", "排除的插件名，逗号分隔，如 -nm ssh,rdp")
 
 	// 兼容：-num 曾用于 poc 速率
 	fs.IntVar(&cfg.Legacy.PocNum, "num", 20, "（兼容保留）")
+
+	return fs, st
+}
+
+// Parse 解析命令行参数。args 不包含程序名。
+func Parse(args []string) (*Config, error) {
+	cfg := &Config{
+		PortThreads:  1000,
+		BruteThreads: 8,
+		WebThreads:   200,
+		Timeout:      2 * time.Second,
+		WebTimeout:   3 * time.Second,
+		Retries:      1,
+		LinkProfile:  "auto",
+		FPAssets:     10,
+		OOBWait:      3 * time.Second,
+		VulnBudget:   10 * time.Minute,
+		OOBAuto:      true,
+		LogLevel:     3,
+		OutputFile:   "outcome.txt",
+		DBPath:       "lscan.db",
+		WebAddr:      "127.0.0.1:8899",
+	}
+
+	fs, st := newFlagSet(cfg)
 
 	// 标准库 flag 在遇到第一个位置参数后就停止解析：`lscan 192.168.1.0/24 -satt`
 	// 会让 -satt 被静默吞掉。这里先把 flag 与位置参数分开，再让 flag 包按原语义解析，
@@ -408,7 +557,7 @@ func Parse(args []string) (*Config, error) {
 		parseArgs = append(parseArgs, positional...)
 	}
 	if err := fs.Parse(parseArgs); err != nil {
-		// -help：flag 包已经把用法打到 stderr，这里只做语义归一，不再重复输出
+		// -help：flag 包的输出已经被 newFlagSet 关掉，用法由 main 打印一次
 		if errors.Is(err, flag.ErrHelp) {
 			return nil, ErrHelp
 		}
@@ -422,23 +571,85 @@ func Parse(args []string) (*Config, error) {
 	// 默认值必须永远合法，不能因为默认值把一次正常扫描拦下来。
 	explicit := make(map[string]bool, 8)
 	fs.Visit(func(f *flag.Flag) { explicit[f.Name] = true })
-	if err := cfg.validateExplicit(explicit); err != nil {
+	// 顺序固定（与帮助里的声明顺序一致）：用 map 遍历时"哪个参数先报"是随机的，
+	// 同一条命令在不同进程里给出的第一个错误都不一样。
+	durErrs := []durFlagErr{
+		{"time", &st.durErrTime},
+		{"wto", &st.durErrWeb},
+		{"gt", &st.durErrGT},
+		{"oob-wait", &st.durErrOOB},
+		{"vuln-budget", &st.durErrVuln},
+	}
+	if err := cfg.validateExplicit(explicit, durErrs); err != nil {
 		return nil, err
 	}
 
-	cfg.Users = splitList(users)
-	cfg.UserFiles = splitList(userFiles)
-	cfg.Passwords = splitList(passes)
-	cfg.PassFiles = splitList(passFiles)
-	cfg.NoModules = splitList(noMods)
-	cfg.PocSeverity = splitList(pocSev)
-	cfg.PocTags = splitList(pocTags)
+	cfg.PluginDirExplicit = explicit["plugdir"]
+	cfg.Users = splitList(st.users)
+	cfg.UserFiles = splitList(st.userFiles)
+	cfg.Passwords = splitList(st.passes)
+	cfg.PassFiles = splitList(st.passFiles)
+	cfg.NoModules = splitList(st.noMods)
+	cfg.PocSeverity = splitList(st.pocSev)
+	if err := validatePocSeverities(cfg.PocSeverity); err != nil {
+		return nil, err
+	}
+	cfg.PocTags = splitList(st.pocTags)
 	cfg.PortsExplicit = cfg.Port != "" || cfg.PortFile != "" || cfg.AllPorts
+
+	// 排除项在这里就展开成结构，别留到 target 阶段：
+	// 用户写错了（比如 -ep 8000-）应该在开扫前就报错。
+	cfg.ExcludeHosts = splitList(st.excludeHosts)
+	if p, err := ParsePortList(st.excludePorts); err != nil {
+		return nil, fmt.Errorf("-ep %w", err)
+	} else {
+		cfg.ExcludePorts = p
+	}
 
 	if err := cfg.normalize(); err != nil {
 		return nil, err
 	}
 	return cfg, nil
+}
+
+// ParsePortList 把端口表达式展开成去重排序的 []int。
+//
+// 与 target.ParsePorts 的区别：这里只服务于 -ep（排除端口），
+// 放在 config 里是为了避免 config→target 的循环依赖。
+func ParsePortList(raw string) ([]int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	if err := ValidatePortExpr(raw); err != nil {
+		return nil, err
+	}
+	seen := make(map[int]struct{}, 32)
+	var out []int
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if i := strings.Index(part, "-"); i >= 0 {
+			lo, _ := strconv.Atoi(strings.TrimSpace(part[:i]))
+			hi, _ := strconv.Atoi(strings.TrimSpace(part[i+1:]))
+			for p := lo; p <= hi; p++ {
+				if _, ok := seen[p]; !ok {
+					seen[p] = struct{}{}
+					out = append(out, p)
+				}
+			}
+			continue
+		}
+		p, _ := strconv.Atoi(part)
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	sort.Ints(out)
+	return out, nil
 }
 
 // DefaultOOBListenAddr 自动反连（-oob-auto）默认监听的地址。
@@ -487,7 +698,27 @@ func splitList(s string) []string {
 // 过去这类错误一律被 normalize 静默夹到合法区间：-t 0 变成 1、-p 100-1 变成 1-100、
 // -rate -100 变成不限速。用户改了参数却看不出变化，只能怀疑"这工具是不是没生效"。
 // 现在显式给了非法值就报错——参数错误应该在开扫前就停下，而不是跑完一轮才让人发现。
-func (c *Config) validateExplicit(set map[string]bool) error {
+// durFlagErr 一个时长参数的解析错误槽（顺序即报错顺序）
+type durFlagErr struct {
+	name string
+	slot *error
+}
+
+func (c *Config) validateExplicit(set map[string]bool, durErrs []durFlagErr) error {
+	// 时长解析失败先报：它连值都没拿到，后面的范围校验没有意义。
+	// 多个参数同时写错时全部列出（按声明顺序），不要只报一条。
+	var durMsgs []string
+	for _, d := range durErrs {
+		if d.slot == nil || *d.slot == nil {
+			continue
+		}
+		if set[d.name] {
+			durMsgs = append(durMsgs, fmt.Sprintf("-%s %v", d.name, *d.slot))
+		}
+	}
+	if len(durMsgs) > 0 {
+		return errors.New(strings.Join(durMsgs, "；"))
+	}
 	if set["p"] {
 		if err := ValidatePortExpr(c.Port); err != nil {
 			return err
@@ -529,7 +760,257 @@ func (c *Config) validateExplicit(set map[string]bool) error {
 	if set["vuln-budget"] && c.VulnBudget <= 0 {
 		return fmt.Errorf("-vuln-budget 必须大于 0（当前 %s）", c.VulnBudget)
 	}
+	if set["gt"] && c.GlobalTimeout < 0 {
+		return fmt.Errorf("-gt 不能为负（当前 %s；0 表示不限）", c.GlobalTimeout)
+	}
+	if set["flush"] && c.FlushEvery < 0 {
+		return fmt.Errorf("-flush 不能为负（当前 %d；0 表示只在结束时落盘）", c.FlushEvery)
+	}
+	if set["max-redirect"] && c.MaxRedirect < 0 {
+		return fmt.Errorf("-max-redirect 不能为负（当前 %d）", c.MaxRedirect)
+	}
+	if set["hash"] && strings.TrimSpace(c.HashValue) != "" {
+		if _, err := NormalizeNTLMHash(c.HashValue); err != nil {
+			return fmt.Errorf("-hash %w", err)
+		}
+	}
+	if set["iface"] && strings.TrimSpace(c.Iface) != "" {
+		ip := net.ParseIP(strings.TrimSpace(c.Iface))
+		if ip == nil {
+			return fmt.Errorf("-iface 必须是本机网卡上的 IP 地址（当前 %q）", c.Iface)
+		}
+		if !isLocalIP(ip) {
+			return fmt.Errorf("-iface %s 不是本机网卡上的地址（请用 ip addr / ifconfig 确认出口 IP）", ip)
+		}
+	}
+	if set["logl"] && (c.LogLevel < 0 || c.LogLevel > 5) {
+		return fmt.Errorf("-logl 日志等级必须在 0-5 之间（当前 %d）", c.LogLevel)
+	}
+	if c.AllPorts && (c.Port != "" || c.PortFile != "") {
+		// 两个参数都在描述端口范围，静默按其中一个执行会让用户以为扫了全端口。
+		return fmt.Errorf("-apon（全端口）不能与 -p/-pf 同时使用：请二选一")
+	}
+	if strings.TrimSpace(c.Port) != "" && strings.TrimSpace(c.PortFile) != "" {
+		// 早先按 switch 顺序静默取 -p、把 -pf 整个丢掉：用户以为两个来源合并了。
+		return fmt.Errorf("-p 与 -pf 不能同时使用：请二选一（-p 写端口，-pf 读端口文件）")
+	}
+	// 输出路径两两不能相同：-o 与 -json 早先单独判过，-html / -sarif / -assets /
+	// -json-summary 指向同一个文件时却是后写的覆盖先写的，而且 exit 0。
+	type outPath struct{ flag, path string }
+	paths := []outPath{
+		{"-o", c.OutputFile},
+		{"-json", c.JSONFile},
+		{"-html", c.HTMLFile},
+		{"-json-summary", c.JSONSummary},
+		{"-sarif", c.SARIFFile},
+		{"-assets", c.AssetsFile},
+	}
+	// -db / -resume 同样是"本进程独占写"的文件：和报告撞车时，SQLite 打开会建库、
+	// Sink 的 O_TRUNC 会截断、断点写入会追加，最后两个产物都废掉。
+	// -no-save-db / -modules / -web 不碰台账，别为没发生的事报错。
+	if !c.NoSaveDB && !c.ShowModule && !c.Web {
+		paths = append(paths, outPath{"-db", c.DBPath})
+	}
+	if strings.TrimSpace(c.ResumeFile) != "" {
+		paths = append(paths, outPath{"-resume", c.ResumeFile})
+	}
+	for i := 0; i < len(paths); i++ {
+		if strings.TrimSpace(paths[i].path) == "" {
+			continue
+		}
+		for j := i + 1; j < len(paths); j++ {
+			if strings.TrimSpace(paths[j].path) == "" {
+				continue
+			}
+			if samePath(paths[i].path, paths[j].path) {
+				return fmt.Errorf("%s 与 %s 不能指向同一个文件（%s）：两个写者会互相覆盖",
+					paths[i].flag, paths[j].flag, paths[i].path)
+			}
+		}
+	}
+	if set["sc"] && strings.TrimSpace(c.Shellcode) != "" {
+		if err := validateShellcode(c.Shellcode); err != nil {
+			return err
+		}
+	}
+	if set["oob-dns-suffix"] && strings.TrimSpace(c.OOBDNSSuffix) != "" {
+		if err := validateDNSSuffix(c.OOBDNSSuffix); err != nil {
+			return err
+		}
+	}
+	if c.AliveOnly && c.AttackScan {
+		// -ao 是"只看存活"，-satt 是"全量插件"，同时给等于让用户猜哪个生效。
+		return fmt.Errorf("-ao（仅存活探测）不能与 -satt（全量插件）同时使用：请二选一")
+	}
+	if set["num"] && c.Legacy.PocNum < 0 {
+		return fmt.Errorf("-num 不能为负（当前 %d；该参数已废弃，仅为兼容保留）", c.Legacy.PocNum)
+	}
 	return nil
+}
+
+// samePath 判断两个输出路径是否指向同一个文件。
+//
+// 只比字符串是不够的：macOS（APFS 默认）/Windows 上 out.txt 与 OUT.TXT 是同一个
+// 文件，字符串/绝对路径都不相等，于是校验放过、两个写者打开同一个 inode
+// （一个截断另一个）。这里分三层判断：
+//  1. 归一后的字符串相等；
+//  2. 两个路径都已存在：直接问文件系统是不是同一个文件（顺带覆盖硬链接/软链接）；
+//  3. 都不存在但只差大小写：在大小写不敏感的系统上视为同一个文件。
+func samePath(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if ca == cb {
+		return true
+	}
+	absA, errA := filepath.Abs(ca)
+	absB, errB := filepath.Abs(cb)
+	if errA != nil || errB != nil {
+		return false
+	}
+	if absA == absB {
+		return true
+	}
+	sa, e1 := os.Stat(absA)
+	sb, e2 := os.Stat(absB)
+	if e1 == nil && e2 == nil {
+		return os.SameFile(sa, sb)
+	}
+	if strings.EqualFold(absA, absB) && caseInsensitiveFS() {
+		return true
+	}
+	return false
+}
+
+// caseInsensitiveFS 当前系统默认文件系统是否大小写不敏感。
+//
+// 只用来兜「两个路径都还不存在」的场景：Linux 上 a.txt / A.TXT 是两个文件，
+// 不能因为大小写一样就拦住用户。
+func caseInsensitiveFS() bool {
+	return runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+}
+
+// validateShellcode 校验 -sc 的取值：bind / add / guest / file:<path> / hex。
+// 早先完全不校验，写错的 shellcode 会被一路带到 ms17010exp 才失败（或者更糟：
+// 静默什么都不做）。
+func validateShellcode(v string) error {
+	s := strings.TrimSpace(v)
+	switch strings.ToLower(s) {
+	case "bind", "add", "guest":
+		return nil
+	}
+	if strings.HasPrefix(strings.ToLower(s), "file:") {
+		p := strings.TrimSpace(s[len("file:"):])
+		if p == "" {
+			return fmt.Errorf("-sc file: 后面必须跟 shellcode 文件路径")
+		}
+		return nil
+	}
+	if len(s)%2 == 0 && len(s) > 0 {
+		if _, err := hex.DecodeString(s); err == nil {
+			return nil
+		}
+	}
+	return fmt.Errorf("-sc 取值非法 %q：支持 bind / add / guest / file:<路径> / 十六进制串", v)
+}
+
+// validateDNSSuffix 校验 -oob-dns-suffix：它会被拼成 {{oob.DNS}} 的域名后缀，
+// 含空格或非法字符时模板渲染出来的域名一定解析不到，但此前是静默接受。
+func validateDNSSuffix(v string) error {
+	s := strings.TrimSpace(v)
+	if strings.Contains(s, "://") {
+		return fmt.Errorf("-oob-dns-suffix 只填域名后缀，不要带协议：%q", v)
+	}
+	if strings.HasPrefix(s, ".") || strings.HasSuffix(s, ".") {
+		return fmt.Errorf("-oob-dns-suffix 不能以 . 开头或结尾：%q", v)
+	}
+	if !strings.Contains(s, ".") {
+		return fmt.Errorf("-oob-dns-suffix 需要是完整后缀（如 oob.example.com）：%q", v)
+	}
+	for _, r := range s {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '-', r == '.':
+		default:
+			return fmt.Errorf("-oob-dns-suffix 含非法字符 %q：%q", string(r), v)
+		}
+	}
+	// 逐标签校验：空标签（a..b）和首尾连字符（-a.com、a-.com）都会渲染出
+	// 解析不到的域名——模板发得出去、命中永远等不到，比直接报错更难查。
+	if len(s) > 253 {
+		return fmt.Errorf("-oob-dns-suffix 太长（%d 字符，域名上限 253）：%q", len(s), v)
+	}
+	for _, label := range strings.Split(s, ".") {
+		switch {
+		case label == "":
+			return fmt.Errorf("-oob-dns-suffix 有空标签（连续的点）：%q", v)
+		case len(label) > 63:
+			return fmt.Errorf("-oob-dns-suffix 的单级标签不能超过 63 字符：%q", v)
+		case strings.HasPrefix(label, "-") || strings.HasSuffix(label, "-"):
+			return fmt.Errorf("-oob-dns-suffix 的单级标签不能以 - 开头或结尾：%q", v)
+		}
+	}
+	return nil
+}
+
+// pocSeverities 允许的 PoC 级别，与 -pocsev 的帮助文案保持一致。
+var pocSeverities = map[string]bool{
+	"critical": true, "high": true, "medium": true, "low": true, "info": true,
+}
+
+func validatePocSeverities(list []string) error {
+	for _, raw := range list {
+		v := strings.ToLower(strings.TrimSpace(raw))
+		if v == "" {
+			continue
+		}
+		if !pocSeverities[v] {
+			return fmt.Errorf("-pocsev 未知级别 %q（可用 critical,high,medium,low,info）", raw)
+		}
+	}
+	return nil
+}
+
+// isLocalIP 判断 IP 是否挂在本机某个网卡上。
+//
+// 只看格式会放过 8.8.8.8 这类地址，随后所有 dial 都绑到一个不存在的源地址，
+// 表现成"扫完了 0 命中"，日志还写着"已绑定本地出口 IP"。
+func isLocalIP(ip net.IP) bool {
+	if ip.IsLoopback() || ip.IsUnspecified() {
+		return true
+	}
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return true // 取不到网卡信息时不做拦截，交给拨号层报错
+	}
+	for _, a := range addrs {
+		if n, ok := a.(*net.IPNet); ok && n.IP.Equal(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// NormalizeNTLMHash 校验并归一化一个 NTLM hash。
+//
+// 接受两种写法：32 位 hex（NT hash），或 LM:NT 的 64 位形式（取后 32 位 NT 段）。
+// 内网里导出来的 hash 基本都是 "aad3b435b51404eeaad3b435b51404ee:31d6cfe0d16ae931b73c59d7e0c089c0"
+// 这种 dump 原样贴过来的格式，让用户自己切一半太不友好。
+func NormalizeNTLMHash(raw string) (string, error) {
+	h := strings.TrimSpace(raw)
+	if h == "" {
+		return "", nil
+	}
+	if i := strings.LastIndex(h, ":"); i >= 0 {
+		h = strings.TrimSpace(h[i+1:])
+	}
+	h = strings.TrimPrefix(strings.TrimPrefix(h, "0x"), "0X")
+	if len(h) != 32 {
+		return "", fmt.Errorf("NTLM hash 长度应为 32 位 hex（当前 %d 位：%q）", len(h), h)
+	}
+	for _, r := range h {
+		if !((r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')) {
+			return "", fmt.Errorf("NTLM hash 含非 hex 字符: %q", raw)
+		}
+	}
+	return strings.ToLower(h), nil
 }
 
 // ValidatePortExpr 只做语法与取值校验，不展开端口（展开在 internal/target，那里负责去重排序）。
@@ -673,6 +1154,17 @@ func (c *Config) normalize() error {
 	if c.DBPath == "" {
 		c.DBPath = "lscan.db"
 	}
+	if c.FlushEvery < 0 {
+		c.FlushEvery = 0
+	}
+	if c.MaxRedirect < 0 {
+		c.MaxRedirect = 0
+	}
+	c.Iface = strings.TrimSpace(c.Iface)
+	c.UserAgent = strings.TrimSpace(c.UserAgent)
+	c.Cookie = strings.TrimSpace(c.Cookie)
+	c.Domain = strings.TrimSpace(c.Domain)
+	c.SSHKeyPath = strings.TrimSpace(c.SSHKeyPath)
 	if (c.Host == "" && c.HostFile == "" && c.URL == "" && c.URLFile == "") && !c.ShowModule && !c.Web && !c.ShowVersion {
 		return ErrNoTarget
 	}
@@ -712,55 +1204,95 @@ func UsageText() string {
 
 参数:
     -h, -host string   扫描目标：192.168.1.1 | 192.168.1.1-255 | 192.168.1.0/24 | a.com
+                       写 host:port 时扫「默认端口表 + 该端口」；只想扫一个端口请用 -p
     -hf string         目标文件（每行一个 IP/CIDR/host:port；写成 host:port 的行
                        只扫该主机的这个端口，其余主机仍扫 -p/默认端口表）
     -p string          端口：22 | 1-65535 | 22,80,3306
     -pf string         端口文件
+    -eh string         排除主机：10.0.0.1,10.0.1.0/24,10.0.2.1-100
+    -ehf string        排除主机文件（每行一个，支持 # 注释）
+    -ep string         排除端口：22,8000-8010
     -u / -uf           直接给 URL 列表 / URL 文件（跳过主机探测）
+                       带路径的 URL（如 http://h/app/index.php）会把 /app/ 作为
+                       PoC 的基路径；同 origin 的不同路径是不同目标
     -m string          只运行指定插件，逗号分隔
     -nm string         排除插件，逗号分隔
     -ifms              信息收集模式（默认）
     -satt              扫描探测模式（全量插件）
     -modules           列出已注册插件
-    -apon              全端口扫描
+    -apon              全端口扫描（与 -p/-pf 互斥）
     -np                跳过存活探测
+
+  阶段开关（只做一半的扫描）:
+    -ao                仅存活探测（摸底用，不扫端口不跑插件）
+    -nobr              禁用全部口令类插件（只做信息收集与未授权/漏洞检测）
+    -ntp               存活探测禁用 TCP 补充探测（只信 ICMP）
+    -nsp               禁用子网预筛（默认对 >1024 个目标按 /24 抽样跳过空段）
+
+  性能:
     -tps int           端口扫描并发（默认 1000）
     -t int             单目标口令爆破并发（默认 8）
     -wt int            web 并发（默认 200）
-    -time duration     TCP 超时（默认 2s）
+    -time duration     TCP 超时（默认 2s，支持 3 / 3s / 500ms）
     -wto duration      web 超时（默认 3s）
     -retry int         超时端口重试次数（默认 1）
     -rate int          全局每秒请求上限（0 不限）
+    -gt duration       全局超时（默认 0 不限；到点中止扫描并写完已有报告）
     -no-adaptive       关闭按主机 RTT 折算的自适应超时
     -link-profile str  链路档位 auto|lan|metro|wan（默认 auto，决定全端口预算）
     -resume string     断点文件：存在则跳过已完成主机续扫，运行中持续写进度
                        （签名覆盖「主机集合 + 端口集合 + 目标顺序」，改了任一项就要换文件；
                          文件里含完整内网目标集，泄漏等同于资产清单）
-    -states            逐条上报 closed/filtered 端口判定（默认只给汇总）
-    -user/-userf/-pwd/-pwdf  自定义账号与密码字典
-    -o string          文本报告（默认 outcome.txt）
-    -json string       JSONL 结果文件
-    -logl int          日志等级 0-5（默认 3）
-    -q                 静默：只输出命中
+    -states            逐条上报 closed/filtered 端口判定（默认只给汇总；打开即 Info 可见）
+
+  凭据:
+    -user/-userf       用户名 / 用户名字典
+    -pwd/-pwdf         密码 / 密码字典
+    -upf string        用户:密码对文件（每行 user:pass）。给了它就不再跑笛卡尔积
+    -hashf string      NTLM hash 文件（SMB/WMI pass-the-hash，每行 32 位 hex）
+    -hash string       单个 NTLM hash（也接受 LM:NT 形式，自动取 NT 段）
+    -sshkey string     SSH 私钥文件路径（启动时解析，非法/加密私钥直接报错）
+    -domain string     域（SMB/LDAP 认证使用）
+    （密码字典里写 {user}123 会按每个账号派生成 <user>123 的变体）
+
+  输出:
+    -o string          文本报告（默认 outcome.txt，每次运行覆盖）
+    -json string       JSONL 结果文件（Result 原样编码）
+    -ndjson            命中以扁平 NDJSON 打到 stdout（供 agent / jq 消费）
+    -flush int         每多少条结果 flush 落盘（默认 1 = 每条，0 = 只在结束时）
+    -logl int          日志等级 0-5（默认 3；ERROR 不受等级限制，始终输出）
+    -q                 静默：只输出命中（ERROR 仍会输出）
     -no-color          关闭颜色
     -socks5 string     socks5 代理
     -proxy string      http 代理
+    -iface string      绑定本地出口 IP（多网卡/多 VPN 场景；非本机地址直接报错）
+    -ua string         自定义 User-Agent
+    -cookie string     全局 Cookie（带认证的 PoC / 指纹抓取需要）
+    -max-redirect int  HTTP 最大重定向次数（默认 10；0 = 不跟随）
     -sc string         MS17-010 shellcode
     -nosp              关闭服务 banner 指纹（非标准端口的服务识别）
     -fprules string    外部 Web 技术指纹规则（wappalyzer YAML，替换内置库）
     -nofp              关闭内置 Web 技术指纹库（默认启用，约 1.6 万条规则）
     -fpassets int      抓取几个同源 JS/CSS 做内容指纹（默认 10，0 关闭）
 
+  Redis 利用链（默认只检测未授权，给了下面任一参数才动手）:
+    -redis-file string         本地公钥文件（写入目标 ~/.ssh/authorized_keys）
+    -redis-shell string        写 webshell 的绝对路径
+    -redis-write-path string   任意文件写入的目标路径
+    -redis-write-content str   写入内容
+    -redis-write-file string   从本地文件读内容写入
+    -noredis                   只检测未授权，不做任何写入
+
   OOB 反连（盲打验证，离线可用）:
-    -oob-auto         扫描探测模式（-satt / -m poc）下自动起本地收集器（默认开，false 关闭）
-    -oob-listen string 本进程起 mock 反连服务，如 0.0.0.0:9999（默认 0.0.0.0:9999）
-    -oob-server string 反连平台地址，如 http://10.0.0.5:9999（配合上面或内网自建）
+    -oob-auto          扫描探测模式（-satt / -m poc）下自动起本地收集器（默认开）
+    -oob-listen string 本进程起 mock 反连服务，如 0.0.0.0:9999
+    -oob-server string 反连平台地址，如 http://10.0.0.5:9999
     -oob-advertise string  自动模式写进模板的反连主机（空 = 按目标探测本机出口 IP）
     -oob-wait duration 命中等待时间（默认 3s）
-    -oob-dns-suffix str 反连域名后缀（如 oob.example.com）：配置后 {{oob.DNS}} 渲染为 <token>.<后缀>
+    -oob-dns-suffix str 反连域名后缀（如 oob.example.com）
     -vuln-budget duration 单目标漏洞类插件执行预算（默认 10m）
 
-  PoC 漏洞模板（xray v2 兼容）:
+  PoC 漏洞模板（xray v2 兼容，自动识别 nuclei / afrog 格式）:
     -poc string        PoC 文件或目录（独占，优先于 -pocdir）
     -pocdir string     模板目录（默认 ./pocs）
     -pocsev string     只跑指定级别：critical,high,medium,low,info
@@ -784,6 +1316,7 @@ func UsageText() string {
     -web-pass string   控制台访问密码（空 = 随机生成，启动时打印）
 
   其它:
+    -plugdir string    外部工具插件目录（默认 ./plugins；放 nuclei/curl 之类清单）
     -version           打印版本号并退出
 `
 }

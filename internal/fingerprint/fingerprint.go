@@ -220,6 +220,36 @@ func (p *Prober) ProbeService(ctx context.Context, host string, port int, hint s
 		return finish(res)
 	}
 
+	// ---- 4.5 二级探针：nmap 风格的兜底 ----
+	//
+	// 走到这里说明前面四步都没给出结论。对 HTTP/DNS/RMI/SOCKS/MS-SQL 这类
+	// "客户端先说话"的协议，不发一个符合协议的请求服务端一个字都不回，
+	// 前面几步必然全空。这一层只在**此时**才跑，所以识别出来的端口
+	// 完全不额外发一个字节。
+	if !p.opt.DisableActive {
+		if fb := p.probeVersionFallback(ctx, host, port); fb != nil {
+			// 二级结论优先级低：只填服务名/产品/版本，不覆盖已有的 banner 与 TLS 判定
+			if res.Service == "" {
+				res.Service = fb.Service
+			}
+			if res.Product == "" {
+				res.Product = fb.Product
+			}
+			if res.Version == "" {
+				res.Version = fb.Version
+			}
+			if res.Banner == "" && fb.Banner != "" {
+				res.Banner = fb.Banner
+			}
+			if !res.TLS && fb.TLS {
+				res.TLS = true
+			}
+			res.Confidence = fb.Confidence
+			res.Probes = append(res.Probes, fb.Probes...)
+			return finish(res)
+		}
+	}
+
 	// ---- 5. 端口兜底 ----
 	return finish(p.portFallback(res, hintSvc))
 }

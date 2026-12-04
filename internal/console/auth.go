@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -79,17 +80,66 @@ func (s *Server) verifyJWT(token string) (*claims, error) {
 	return &c, nil
 }
 
+// requestToken 取出本次请求携带的 token（Cookie 优先，其次 Bearer）。
+func requestToken(r *http.Request) string {
+	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
+		return c.Value
+	}
+	if h := r.Header.Get("Authorization"); strings.HasPrefix(h, "Bearer ") {
+		return strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+	}
+	return ""
+}
+
+func tokenFingerprint(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return hex.EncodeToString(sum[:])
+}
+
+// revokeToken 把 token 记入登出名单（直到它自然过期）。
+func (s *Server) revokeToken(token string) {
+	if token == "" {
+		return
+	}
+	c, err := s.verifyJWT(token)
+	if err != nil {
+		return
+	}
+	s.revokedMu.Lock()
+	defer s.revokedMu.Unlock()
+	now := time.Now().Unix()
+	for k, exp := range s.revoked {
+		if exp < now {
+			delete(s.revoked, k)
+		}
+	}
+	s.revoked[tokenFingerprint(token)] = c.Expires
+}
+
+// isRevoked 判断 token 是否已登出。
+func (s *Server) isRevoked(token string) bool {
+	s.revokedMu.Lock()
+	defer s.revokedMu.Unlock()
+	_, ok := s.revoked[tokenFingerprint(token)]
+	return ok
+}
+
 // authed 判断请求是否带有效会话（Cookie 或 Bearer 任一即可）
 func (s *Server) authed(r *http.Request) bool {
 	if c, err := r.Cookie(sessionCookie); err == nil && c.Value != "" {
-		if _, err := s.verifyJWT(c.Value); err == nil {
-			return true
+		if !s.isRevoked(c.Value) {
+			if _, err := s.verifyJWT(c.Value); err == nil {
+				return true
+			}
 		}
 	}
 	h := r.Header.Get("Authorization")
 	if strings.HasPrefix(h, "Bearer ") {
-		if _, err := s.verifyJWT(strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))); err == nil {
-			return true
+		tok := strings.TrimSpace(strings.TrimPrefix(h, "Bearer "))
+		if !s.isRevoked(tok) {
+			if _, err := s.verifyJWT(tok); err == nil {
+				return true
+			}
 		}
 	}
 	return false
@@ -168,6 +218,8 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	// 登出要把当前 token 记入名单：否则 Bearer token 还能继续用到 7 天后。
+	s.revokeToken(requestToken(r))
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,
 		Value:    "",

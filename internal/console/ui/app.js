@@ -25,7 +25,7 @@ const S = {
     projectEdit: 0,     // 项目页正在编辑的项目（0 = 新建）
     scheduleProject: 0, // 从项目页跳过来时预选的项目
     filter: {
-        tasks: { project: 0, q: '' },
+        tasks: { project: 0, q: '', page: 0, size: 50 },
         assets: { project: 0, q: '', service: '', sort: '', page: 0, size: 50, task: 0 },
         reports: { sev: [], q: '', page: 0, size: 50 },
         ledger: { sev: [], status: '', q: '', page: 0, size: 50, task: 0, sort: '' },
@@ -257,6 +257,14 @@ function hideLogin() {
 async function doLogin(e) {
     e.preventDefault();
     const btn = $('#login-btn');
+    // 空密码直接给中文提示：input 不带 required 之后浏览器不会再弹气泡，
+    // 而账号密码框是唯一入口，静默无响应最容易被当成"按钮坏了"。
+    if (!$('#login-pass').value.trim()) {
+        $('#login-err').hidden = false;
+        $('#login-err').textContent = '请输入访问密码';
+        $('#login-pass').focus();
+        return;
+    }
     btn.disabled = true;
     btn.textContent = '登录中…';
     try {
@@ -275,6 +283,20 @@ async function doLogin(e) {
 
 async function doLogout() {
     try { await api('/api/logout', { method: 'POST' }); } catch (e) { /* 已失效也照样回登录页 */ }
+    // 先停掉任务轮询：doLogout 用 replaceState 换 hash（不触发 hashchange），
+    // 而清 timer 只在 route() 里做——不停的话退出后每 2 秒继续打一条 401。
+    if (S.timer) { clearInterval(S.timer); S.timer = 0; }
+    S.view = 'overview';
+    // 退出后把路由/标题/抽屉复位：否则地址栏还停在 #/reports、标题还是"命中报告"，
+    // 重新登录会直接落回上一次的页面，看起来像"退出没退干净"。
+    S.meta = null;
+    closeDrawer();
+    $('#page').innerHTML = '';
+    document.title = 'Lscan 控制台';
+    if (location.hash && location.hash !== '#/overview') {
+        // replaceState 不触发 hashchange，避免退出瞬间又跑一遍 route() 去撞 401
+        history.replaceState(null, '', location.pathname + location.search + '#/overview');
+    }
     showLogin('已退出登录');
 }
 
@@ -347,6 +369,7 @@ function applyRouteQuery() {
     // 路由参数是过滤条件的唯一来源：没带 project 就是"全部"，避免上次的过滤粘住下一页
     if (S.view === 'tasks') {
         S.filter.tasks.project = q.has('project') ? (Number(q.get('project')) || 0) : 0;
+        S.filter.tasks.page = 0; // 换项目/换入口时回第一页，避免停在不存在的页码
     }
     if (S.view === 'schedules') {
         S.scheduleProject = q.has('project') ? (Number(q.get('project')) || 0) : 0;
@@ -570,7 +593,7 @@ async function renderScan() {
                             <span class="hint">项目在「项目」页创建；选定后任务会归档到该项目，方便后期索引</span>
                         </label>
                         <label class="field"><span>任务名（可空）</span>
-                            <input type="text" name="name" placeholder="默认取目标摘要">
+                            <input type="text" name="name" maxlength="60" placeholder="默认取目标摘要">
                         </label>
                         <label class="field"><span>目标</span>
                             <textarea name="targets" placeholder="10.0.0.0/24&#10;192.168.1.10&#10;10.0.0.5:8080,10.0.0.6"></textarea>
@@ -715,6 +738,7 @@ function bindScanForm() {
             form.reset();
             S.filter.tasks.project = body.project_id;
             S.filter.tasks.q = '';
+            S.filter.tasks.page = 0;
             S.taskId = task.id;
             location.hash = body.project_id ? `#/tasks?project=${body.project_id}` : '#/tasks';
         } catch (e2) {
@@ -729,24 +753,44 @@ function bindScanForm() {
 
 /* ---------------------------------------------------------------- 任务列表 */
 
+// taskFilterQuery 任务列表的查询串：服务端分页 + 服务端关键字。
+// 早先写死 limit=200 并在本地过滤，超过 200 条的库会被静默截断，而「共 N 条」
+// 只数得到当前页——后端明明已经返回了 total。
 function taskFilterQuery() {
     const f = S.filter.tasks;
     const q = new URLSearchParams();
-    q.set('limit', '200');
     if (f.project) q.set('project', f.project);
+    if (f.q) q.set('q', f.q);
+    q.set('page', String(f.page || 0));
+    q.set('size', String(f.size || 50));
     return q;
 }
 
-// filterTasks 关键字在本地过滤：任务列表最多 200 条，前端匹配名称/目标足够快，
-// 也免得每次输入都要打一次接口。
-function filterTasks(items) {
-    const kw = String(S.filter.tasks.q || '').trim().toLowerCase();
-    if (!kw) return items;
-    return items.filter(t =>
-        String(t.name || '').toLowerCase().includes(kw) ||
-        String(t.targets || '').toLowerCase().includes(kw) ||
-        String(t.project_name || '').toLowerCase().includes(kw) ||
-        String(t.command || '').toLowerCase().includes(kw));
+// renderTaskStats 统一更新「运行中 N 个 / 共 N 条 / 第 x 页」。
+//
+// pollTasks 只重绘表体，早先这三处计数就再也不动了：任务跑完后 chip 一直写着
+// "运行中 1 个"，点「刷新」也不变。把它们抽出来，两个渲染路径一起调。
+function renderTaskStats(data, unfiled) {
+    const f = S.filter.tasks;
+    const total = Number(data.total || 0);
+    const pages = Math.max(1, Math.ceil(total / (f.size || 50)));
+    if (unfiled !== undefined) S.taskUnfiled = Number(unfiled || 0);
+    S.taskTotal = total;
+
+    const chip = $('#task-running-chip');
+    if (chip) chip.textContent = `运行中 ${Number(data.running_tasks || 0)} 个 · 不限并发`;
+    const count = $('#task-count');
+    if (count) {
+        const uf = Number(S.taskUnfiled || 0);
+        count.textContent = `共 ${total} 条${uf ? ` · 未分组 ${uf} 条` : ''}`;
+    }
+    const info = $('#task-page-info');
+    if (info) info.textContent = `第 ${(f.page || 0) + 1} / ${pages} 页 · ${total} 条`;
+    const set = (id, off) => { const b = $(id); if (b) b.disabled = off; };
+    set('#task-first', (f.page || 0) <= 0);
+    set('#task-prev', (f.page || 0) <= 0);
+    set('#task-next', (f.page || 0) + 1 >= pages);
+    set('#task-last', (f.page || 0) + 1 >= pages);
 }
 
 async function renderTasks() {
@@ -759,9 +803,9 @@ async function renderTasks() {
         $('#page').innerHTML = emptyState('任务列表加载失败', err.message);
         return;
     }
-    const all = data.items || [];
-    const items = filterTasks(all);
+    const items = data.items || [];
     const unfiled = Number(projectData.unfiled || 0);
+    const total = Number(data.total || 0);
 
     $('#page').innerHTML = `
     <div class="page-head">
@@ -770,7 +814,7 @@ async function renderTasks() {
             <p>所有扫描任务（含计划扫描自动触发的）。可随时停止、删除单条任务；删除只清掉这一次扫描与其证据，其它任务与台账身份不受影响。</p>
         </div>
         <div class="spacer"></div>
-        <span class="chip">运行中 ${data.running_tasks || 0} 个 · 不限并发</span>
+        <span class="chip" id="task-running-chip">运行中 ${data.running_tasks || 0} 个 · 不限并发</span>
         <a class="btn primary" href="#/scan">新建扫描</a>
     </div>
 
@@ -782,7 +826,7 @@ async function renderTasks() {
             <input type="text" id="task-q" class="grow" placeholder="搜索任务名 / 目标 / 命令" value="${esc(f.q)}">
             <button class="btn sm" id="task-search">搜索</button>
             <button class="btn sm ghost" id="task-reset">重置</button>
-            <span class="sub">共 ${all.length} 条${unfiled ? ` · 未分组 ${unfiled} 条` : ''}</span>
+            <span class="sub" id="task-count">共 ${total} 条${unfiled ? ` · 未分组 ${unfiled} 条` : ''}</span>
             <span class="sub" id="tasks-updated"></span>
             <div class="spacer"></div>
             <button class="btn sm ghost" id="tasks-refresh">刷新</button>
@@ -799,26 +843,48 @@ async function renderTasks() {
                 <tbody>${taskRows(items)}</tbody>
             </table>
         </div>
+        <div class="pager">
+            <span id="task-page-info">第 ${f.page + 1} / ${Math.max(1, Math.ceil(total / f.size))} 页 · ${total} 条</span>
+            <div class="spacer"></div>
+            <button class="btn sm ghost" id="task-first" ${f.page <= 0 ? 'disabled' : ''}>首页</button>
+            <button class="btn sm ghost" id="task-prev" ${f.page <= 0 ? 'disabled' : ''}>上一页</button>
+            <button class="btn sm ghost" id="task-next" ${f.page + 1 >= Math.max(1, Math.ceil(total / f.size)) ? 'disabled' : ''}>下一页</button>
+            <button class="btn sm ghost" id="task-last" ${f.page + 1 >= Math.max(1, Math.ceil(total / f.size)) ? 'disabled' : ''}>末页</button>
+        </div>
     </div>`;
 
     markTasksUpdated();
     bindTasksToolbar();
-    syncTaskPoll(all);
+    renderTaskStats(data, unfiled);
+    syncTaskPoll(Number(data.running_tasks || 0));
     updateBadges({ running: data.running_tasks || 0 });
 }
 
 function bindTasksToolbar() {
     const f = S.filter.tasks;
     const sel = $('#task-project');
-    if (sel) sel.onchange = () => { f.project = Number(sel.value) || 0; renderTasks(); };
-    const search = () => { f.q = $('#task-q').value.trim(); renderTasks(); };
+    if (sel) sel.onchange = () => { f.project = Number(sel.value) || 0; f.page = 0; renderTasks(); };
+    const search = () => { f.q = $('#task-q').value.trim(); f.page = 0; renderTasks(); };
     if ($('#task-search')) $('#task-search').onclick = search;
     if ($('#task-q')) $('#task-q').addEventListener('keydown', e => { if (e.key === 'Enter') search(); });
     if ($('#task-reset')) $('#task-reset').onclick = () => {
-        S.filter.tasks = { project: 0, q: '' };
+        S.filter.tasks = { project: 0, q: '', page: 0, size: 50 };
         location.hash = '#/tasks';
         renderTasks();
     };
+    const jump = (pick) => () => {
+        const pages = Math.max(1, Math.ceil(Number(S.taskTotal || 0) / (f.size || 50)));
+        let p = pick(pages);
+        if (p < 0) p = 0;
+        if (p > pages - 1) p = pages - 1;
+        if (p === (f.page || 0)) return;
+        f.page = p;
+        renderTasks();
+    };
+    if ($('#task-first')) $('#task-first').onclick = jump(() => 0);
+    if ($('#task-prev')) $('#task-prev').onclick = jump(() => (f.page || 0) - 1);
+    if ($('#task-next')) $('#task-next').onclick = jump(() => (f.page || 0) + 1);
+    if ($('#task-last')) $('#task-last').onclick = jump((pages) => pages - 1);
     const btn = $('#tasks-refresh');
     if (btn) {
         btn.onclick = async () => {
@@ -842,9 +908,10 @@ function markTasksUpdated() {
     el.textContent = `更新于 ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
-// 有活跃任务才轮询；手动刷新拿到活跃任务时也能把轮询补开
-function syncTaskPoll(items) {
-    const active = items.some(t => t.status === 'running' || t.status === 'pending');
+// 有活跃任务才轮询；手动刷新拿到活跃任务时也能把轮询补开。
+// 参数用"运行中任务数"而不是当前页的行：分页之后，正在跑的任务完全可能在别的页。
+function syncTaskPoll(running) {
+    const active = Number(running || 0) > 0;
     if (active && !S.timer) S.timer = setInterval(() => pollTasks(), 2000);
     if (!active && S.timer) { clearInterval(S.timer); S.timer = 0; }
 }
@@ -885,14 +952,15 @@ async function pollTasks() {
     } catch (e) {
         return;
     }
-    const all = data.items || [];
-    const items = filterTasks(all);
+    const items = data.items || [];
     const tbody = $('#page table.tbl tbody');
     if (tbody) tbody.innerHTML = taskRows(items);
+    // 计数与 chip 必须一起更新：只换表体的话，任务跑完了还写着"运行中 1 个"。
+    renderTaskStats(data);
     markTasksUpdated();
     updateBadges({ running: data.running_tasks || 0 });
     if (S.taskId) refreshTaskDrawer(S.taskId);
-    syncTaskPoll(all);
+    syncTaskPoll(Number(data.running_tasks || 0));
 }
 
 // deleteTask 删除一次扫描任务（后端会先停掉正在跑的，再清出现记录）
@@ -1694,7 +1762,7 @@ async function renderSettings() {
                     <b>改端口：</b> <code>lscan -web -web-addr 127.0.0.1:9000</code><br>
                     <b>固定密码：</b> <code>lscan -web -web-pass 你的密码</code>（不传则每次启动随机生成并打印）<br>
                     <b>换台账：</b> <code>lscan -web -db /path/to/lscan.db</code><br>
-                    <b>换 PoC 目录：</b> <code>lscan -web -poc ./pocs</code><br>
+                    <b>换 PoC 目录：</b> <code>lscan -web -pocdir ./pocs</code><br>
                     <b>并发：</b> 控制台不限制同时运行的任务数（计划扫描触发的任务同样不限）<br>
                     <b>脚本调用：</b> <code>POST /api/login {"password":"..."}</code> 拿 Bearer token 后带
                     <code>Authorization: Bearer &lt;token&gt;</code>
@@ -1738,7 +1806,7 @@ async function renderProjects() {
                 <form id="project-form" autocomplete="off">
                     <div class="row">
                         <label class="field"><span>项目名</span>
-                            <input type="text" name="name" maxlength="60" placeholder="例如：办公网 / 电商生产 / 客户 A" value="${esc(editing ? editing.name : '')}" required>
+                            <input type="text" name="name" maxlength="60" placeholder="例如：办公网 / 电商生产 / 客户 A" value="${esc(editing ? editing.name : '')}">
                         </label>
                     </div>
                     <label class="field"><span>默认目标</span>
@@ -1865,6 +1933,7 @@ async function deleteProject(id) {
 function gotoProjectTasks(id) {
     S.filter.tasks.project = Number(id) || 0;
     S.filter.tasks.q = '';
+    S.filter.tasks.page = 0;
     location.hash = `#/tasks?project=${Number(id) || 0}`;
     if (parseRoute() === 'tasks') renderTasks();
 }
@@ -1902,18 +1971,18 @@ async function renderSchedules() {
     </div>
 
     <div class="card">
-        <div class="card-head"><h2>新建计划</h2><span class="sub">项目必选 · 目标留空则用项目默认目标</span></div>
+        <div class="card-head"><h2>新建计划</h2><span class="sub">项目可选 · 目标留空则用项目默认目标</span></div>
         <div class="card-body">
             <form id="sched-form" autocomplete="off">
                 <div class="form-grid">
                     <div>
                         <div class="row">
                             <label class="field"><span>计划名</span>
-                                <input type="text" name="name" placeholder="例如：生产网每日巡检">
+                                <input type="text" name="name" maxlength="60" placeholder="例如：生产网每日巡检">
                             </label>
                             <label class="field"><span>项目</span>
-                                <select name="project_id" required>${S.projects.length ? projectOptions(projectID, '', false) : '<option value="0">（还没有项目，请先到「项目」页创建）</option>'}</select>
-                                <span class="hint">计划按项目组织；目标留空时用该项目的默认目标</span>
+                                <select name="project_id">${projectOptions(projectID, '未分组（不归档）', false)}</select>
+                                <span class="hint">挂到项目便于归档；未分组计划不引用项目默认目标，必须自己填目标</span>
                             </label>
                         </div>
                         <label class="field"><span>目标（留空 = 项目默认）</span>
@@ -1933,7 +2002,7 @@ async function renderSchedules() {
                                 </select>
                             </label>
                             <label class="field"><span>自定义间隔（分钟）</span>
-                                <input type="number" name="minutes" min="1" placeholder="仅“自定义”时生效">
+                                <input type="number" name="minutes" placeholder="仅“自定义”时生效">
                             </label>
                         </div>
                         <div class="row">
@@ -2032,12 +2101,15 @@ function bindScheduleForm() {
         const picked = String(fd.get('interval') || '');
         let interval = 0;
         if (picked === 'custom') {
-            interval = num('minutes') * 60;
-            if (!interval) {
+            const mins = num('minutes');
+            // 负数也能被 num() 读出来：!(mins > 0) 同时挡住 0 和负数，
+            // 否则 interval 会是负值，落库后调度器每次检查都"到点"。
+            if (!(mins > 0)) {
                 err.hidden = false;
-                err.textContent = '选了自定义间隔，请填分钟数';
+                err.textContent = '自定义间隔必须是大于 0 的分钟数';
                 return;
             }
+            interval = mins * 60;
         } else {
             interval = Number(picked) || 0;
         }
@@ -2060,9 +2132,9 @@ function bindScheduleForm() {
                 np: fd.get('np') === 'on',
             },
         };
-        if (!projectID) {
+        if (!projectID && !body.scan.targets && !body.scan.urls) {
             err.hidden = false;
-            err.textContent = '请选择项目（计划按项目组织）';
+            err.textContent = '未分组计划没有项目默认目标，请填写目标或 URL（也可以选一个项目）';
             return;
         }
         const btn = $('#sched-submit');
@@ -2098,6 +2170,9 @@ async function runScheduleNow(id) {
         renderSchedules();
     } catch (e) {
         toast('触发失败: ' + e.message, 'err');
+        // 失败时后端已经把 last_status / runs 落库，页面要跟着刷新，
+        // 否则"最近触发"一栏还停在旧值，用户只能手动刷新页面才看到失败原因。
+        renderSchedules();
     }
 }
 
@@ -2153,13 +2228,25 @@ function closeDrawer() {
 /* ---------------------------------------------------------------- 过滤控件 */
 
 function sevToggles(scope, picked) {
-    return `<span class="sev-filter" data-sev-scope="${scope}">${SEVS.map(s => `
+    // 多选时没有"全部"就只能逐个点掉；选中任意级别时补一个一键清空。
+    const clear = picked.length ? `<button type="button" class="sev-toggle" data-sev-clear="1">全部</button>` : '';
+    return `<span class="sev-filter" data-sev-scope="${scope}">${clear}${SEVS.map(s => `
         <button type="button" class="sev-toggle ${picked.includes(s) ? 'on' : ''}" data-sev="${s}">${SEV_LABEL[s]}</button>`).join('')}</span>`;
 }
 
 function bindSevToggles(scope) {
     const box = $(`[data-sev-scope="${scope}"]`);
     if (!box) return;
+    const clear = box.querySelector('[data-sev-clear]');
+    if (clear) {
+        clear.onclick = () => {
+            S.filter[scope].sev = [];
+            S.filter[scope].page = 0;
+            if (scope === 'reports') renderReports();
+            if (scope === 'ledger') renderLedger();
+            if (scope === 'pocs') renderPocs();
+        };
+    }
     box.querySelectorAll('[data-sev]').forEach(btn => {
         btn.onclick = () => {
             const f = S.filter[scope];

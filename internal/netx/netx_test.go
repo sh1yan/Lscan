@@ -3,6 +3,8 @@ package netx
 import (
 	"context"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -159,5 +161,35 @@ func TestGuessScheme(t *testing.T) {
 	}
 	if got := d.GuessScheme("127.0.0.1", 8080, 100*time.Millisecond); got != "http" {
 		t.Fatalf("无监听端口应判定为 http, got %s", got)
+	}
+}
+
+// TestMaxRedirectZeroDoesNotFollow 回归：-max-redirect 0 必须完全不跟随跳转。
+func TestMaxRedirectZeroDoesNotFollow(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/a" {
+			http.Redirect(w, r, "/b", http.StatusFound)
+			return
+		}
+		w.WriteHeader(200)
+	}))
+	defer srv.Close()
+
+	d, err := NewDialer(2*time.Second, "", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer d.Limiter().Close()
+	h, err := NewHTTPClientWithOptions(2*time.Second, d, HTTPOptions{MaxRedirect: 0, Threads: 4})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer h.Close()
+	res, err := h.Get(context.Background(), srv.URL+"/a", FetchOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Code != 302 {
+		t.Fatalf("-max-redirect 0 不应跟随跳转，实际 code=%d", res.Code)
 	}
 }

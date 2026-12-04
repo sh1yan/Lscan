@@ -62,7 +62,7 @@ rules:
     output: {...}                 # 旧式提取，只写变量表
     extractors: [...]             # 新式提取，写变量表 + 结果字段
     brute: {...}                  # 爆破组合
-    stop_if_match: true           # 命中即定值并结束整条 PoC
+    stop_if_match: true           # 命中后停止后续规则（最终判定仍看模板级 expression）
     stop_if_mismatch: true        # 未命中即定值并结束
     before_sleep: 1               # 发请求前等待 N 秒（上限 10）
 ```
@@ -74,7 +74,7 @@ rules:
 ```yaml
 request:
   method: POST
-  path: /api/login          # ^/absolutepath 表示从根路径重写
+  path: /api/login          # 相对「目标基路径」；^/absolutepath 表示从站点根重写
   headers:
     Content-Type: application/json
     X-Token: "{{token}}"
@@ -82,6 +82,33 @@ request:
   follow_redirects: false   # 默认不跟随
   host: vhost.example.com   # 覆盖 Host 头
   type: http                # 可选 http/https，强制切换 scheme
+```
+
+#### path 的解析规则
+
+`path` 不是"从站点根出发的绝对路径"，而是**拼在目标基路径后面**的。目标基路径来自
+扫描目标本身：
+
+| 目标 | 基路径 | `path: /api/login` 实际请求 |
+|---|---|---|
+| `-h 10.0.0.5`（端口扫描出来的 http://10.0.0.5） | `/` | `http://10.0.0.5/api/login` |
+| `-u http://10.0.0.5/app/` | `/app/` | `http://10.0.0.5/app/api/login` |
+| `-u http://10.0.0.5/app/v1/index.php` | `/app/v1/` | `http://10.0.0.5/app/v1/api/login` |
+
+推导只看 URL 结构：以 `/` 结尾按目录；最后一段带扩展名（`index.php`）就当成文件名去掉；
+最后一段没有扩展名（`/app`）按目录补 `/`。**不会去探测站点真实的 Web 根**。
+
+想让某条模板忽略基路径、直接打站点根，把 path 写成 `^` 开头：
+
+```yaml
+path: ^/phpmyadmin/index.php   # 永远是 http://<host>/phpmyadmin/index.php
+```
+
+同一条命令里给多个不同路径，会按「origin + 基路径」各自成为独立目标：
+
+```bash
+./lscan -u http://10.0.0.5/app/,http://10.0.0.5/admin/ -m poc -np
+# → 2 个目标，分别从 /app/ 和 /admin/ 出发
 ```
 
 ### 3.2 request（raw 原始报文）
@@ -244,14 +271,16 @@ brute:
 
 - 规则按 YAML 顺序执行；
 - `poc.expression` 只含 `&&` → 任何一条规则未命中即结束；只含 `||` → 任何一条命中即结束（省掉后续请求）；
-- `stop_if_match` / `stop_if_mismatch` 优先于模板级表达式；
+- `stop_if_mismatch` 未命中即结束整条模板；`stop_if_match` 命中后停止后续规则，但**最终是否算命中仍由模板级 `expression` 决定**（没有 `expression` 时才按"任意规则命中"计）；
+  典型写法：`r0` 做存在性确认并 `stop_if_mismatch`，`r1` 用 `stop_if_match` 收缩请求，顶层 `expression: r0() && r1()`；
 - 命中后记录请求/响应证据（最多 5 条），写入 JSONL 与报告。
 
 ## 9. 与 xray v2 的兼容边界
 
 **已支持**：HTTP / raw / tcp / udp / ssl、`set`/`payloads`、`rules`、`expression(s)`、`output`/`extractors`、`brute`、`stop_if_*`、命名组正则、绝大多数 DSL 函数。
-内置语料：**1697 条模板、4816 条表达式**，其中 2 条上游模板引号写错（`panel-detect`），
-加载期编译失败、运行期该规则判失败不命中（口径含 89 条反连模板，即 `AllowOOB: true`）。
+内置语料：**1,698 个模板文件（默认加载 1,654 条）、4,213 条表达式**，其中 2 条上游模板引号写错（`panel-detect`），
+加载期编译失败、运行期该规则判失败不命中（口径含 89 条反连模板，即 `AllowOOB: true`；
+其中 44 条只依赖 DNS 反连，另需 `-oob-dns-suffix` 才会加载）。
 
 **明确不支持（加载时直接跳过并给出原因，不会“跑了但永远不命中”）**：
 
@@ -271,7 +300,7 @@ brute:
 而仓库自带的 `pocs/`（启用反连口径导入）在 `-satt` 下的实际输出是：
 
 ```
-已加载 1697 条 PoC 模板（扫描 1697 个文件，耗时 129ms），其中 89 条依赖反连
+已加载 1654 条 PoC 模板（扫描 1698 个文件，耗时 182ms），其中 45 条依赖反连，跳过 44 条（只依赖 DNS 反连（需 -oob-dns-suffix 指向可控权威域名）×44）
 ```
 
 反连模板之所以默认可用：`-satt` / `-m poc` 会自动起本地收集器（`-oob-auto`，默认开），
@@ -318,7 +347,7 @@ go run ./cmd/pocimport -src ../afrog/pocs/afrog-pocs -dst pocs -dry-run
 上传一个随后 `unlink(__FILE__)` 的 php 文件、`cmd.exe /c` 回显、`Runtime.exec("id")` 等。
 这是上游 afrog 语料的写法，不是引擎额外加的能力。
 
-**引擎不做风险过滤：1697 条默认全部加载、按模板内容发请求。** 需要收窄时由使用者自己决定：
+**引擎不做风险过滤：默认口径下 1,654 条全部加载、按模板内容发请求。** 需要收窄时由使用者自己决定：
 
 ```bash
 -pocsev critical,high     # 按级别

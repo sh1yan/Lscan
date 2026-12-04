@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,18 +32,55 @@ type Dialer struct {
 	// socks5 dialer（首次使用时构建）
 	socksDialer xproxy.Dialer
 	socksAuth   *socksAuth
+	// iface 绑定的本地出口 IP（空表示未指定）
+	iface string
+}
+
+// Iface 返回绑定的本地出口 IP（未指定时为空串）
+func (d *Dialer) Iface() string { return d.iface }
+
+// DialerOptions 拨号器构造参数
+type DialerOptions struct {
+	Timeout time.Duration
+	Socks5  string
+	Rate    int
+	// Iface 绑定本地出口 IP。
+	//
+	// 作战机上常有多条出口（物理网卡 + 若干 VPN 隧道），默认路由不一定是本次
+	// 授权范围内的那条。绑错了的后果不是"扫不到"，而是"扫到了不该扫的地方"，
+	// 或流量从错误的源地址出去被审计设备记下。日志里会回显实际绑定的 IP。
+	Iface string
 }
 
 // NewDialer 构造拨号器。socks5 形如 socks5://user:pass@127.0.0.1:1080。
 func NewDialer(timeout time.Duration, socks5 string, rate int) (*Dialer, error) {
+	return NewDialerWithOptions(DialerOptions{Timeout: timeout, Socks5: socks5, Rate: rate})
+}
+
+// NewDialerWithOptions 构造拨号器（带出口绑定）
+func NewDialerWithOptions(opt DialerOptions) (*Dialer, error) {
+	timeout := opt.Timeout
 	if timeout <= 0 {
 		timeout = 2 * time.Second
 	}
+	nd := &net.Dialer{Timeout: timeout, KeepAlive: 0}
+	if iface := strings.TrimSpace(opt.Iface); iface != "" {
+		ip := net.ParseIP(iface)
+		if ip == nil {
+			return nil, fmt.Errorf("iface 必须是 IP 地址: %q", iface)
+		}
+		nd.LocalAddr = &net.TCPAddr{IP: ip}
+	}
 	d := &Dialer{
 		timeout: timeout,
-		base:    &net.Dialer{Timeout: timeout, KeepAlive: 0},
-		limiter: NewLimiter(rate),
+		base:    nd,
+		limiter: NewLimiter(opt.Rate),
 	}
+	if d.base.LocalAddr != nil {
+		// 让调用方（engine / main 的日志）能回显"实际从哪个 IP 出去"
+		d.iface = opt.Iface
+	}
+	socks5 := opt.Socks5
 	if socks5 == "" {
 		return d, nil
 	}
@@ -52,6 +90,12 @@ func NewDialer(timeout time.Duration, socks5 string, rate int) (*Dialer, error) 
 	}
 	if strings.ToLower(u.Scheme) != "socks5" {
 		return nil, errors.New("socks5 代理必须以 socks5:// 开头")
+	}
+	// 只校验 scheme 不够：socks5://（空主机）、socks5://host（无端口）、
+	// socks5://host:99999（端口越界）都会被当成"已启用"，然后整轮 0 命中，
+	// 用户看到的是"未发现存活主机"，完全联想不到代理地址写错了。
+	if err := validateSocksAddr(u.Host); err != nil {
+		return nil, fmt.Errorf("socks5 代理地址非法 %q: %w", socks5, err)
 	}
 	d.socksAddr = u.Host
 	var auth *xproxy.Auth
@@ -238,3 +282,25 @@ func IsRefused(err error) bool {
 // wsaConnRefused 即 Windows 的 WSAECONNREFUSED。
 // 不引 golang.org/x/sys/windows 只为一个常量，直接写字面值。
 const wsaConnRefused = 10061
+
+// validateSocksAddr 校验 socks5 的 host:port 是否可用。
+//
+// 接受域名 / IPv4 / [IPv6]，但端口必须是 1-65535 的显式端口：
+// 没写端口时 xproxy 会默默去连 :0，错误只在连接阶段以"全都不通"的形式出现。
+func validateSocksAddr(addr string) error {
+	if strings.TrimSpace(addr) == "" {
+		return errors.New("缺少主机:端口")
+	}
+	host, portStr, err := net.SplitHostPort(addr)
+	if err != nil {
+		return fmt.Errorf("缺少端口（应写成 host:port）")
+	}
+	if strings.TrimSpace(host) == "" {
+		return errors.New("缺少主机")
+	}
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port < 1 || port > 65535 {
+		return fmt.Errorf("端口 %q 非法（应为 1-65535）", portStr)
+	}
+	return nil
+}

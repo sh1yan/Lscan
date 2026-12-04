@@ -37,6 +37,38 @@ type scheduleView struct {
 	Scan        ScanRequest `json:"scan"`
 }
 
+// newScheduleView 统一构造，避免两处漏字段。
+func newScheduleView(sc ledger.Schedule, projectName string, scan ScanRequest) scheduleView {
+	return scheduleView{Schedule: sc, ProjectName: projectName, Scan: scan}
+}
+
+// MarshalJSON 把"停用计划的零值时间"输出成 null。
+//
+// ledger.Schedule.NextRunAt 是 time.Time，零值会被编码成 "0001-01-01T00:00:00Z"：
+// 页面靠 hasTime() 能兜住，但任何按 API 消费的脚本都会拿到一个假日期。
+func (v scheduleView) MarshalJSON() ([]byte, error) {
+	type plain scheduleView // 去掉方法，避免递归
+	raw, err := json.Marshal(plain(v))
+	if err != nil {
+		return nil, err
+	}
+	if !v.NextRunAt.IsZero() && !v.LastRunAt.IsZero() {
+		return raw, nil
+	}
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return nil, err
+	}
+	if v.NextRunAt.IsZero() {
+		m["next_run_at"] = json.RawMessage("null")
+	}
+	// 从未跑过的计划 last_run_at 也是零值：同一个"假日期"问题，一并 null 化。
+	if v.LastRunAt.IsZero() {
+		m["last_run_at"] = json.RawMessage("null")
+	}
+	return json.Marshal(m)
+}
+
 func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
@@ -48,11 +80,7 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 		names := s.projectNames()
 		items := make([]scheduleView, 0, len(list))
 		for _, sc := range list {
-			items = append(items, scheduleView{
-				Schedule:    sc,
-				ProjectName: names[sc.ProjectID],
-				Scan:        s.scanOfSchedule(sc),
-			})
+			items = append(items, newScheduleView(sc, names[sc.ProjectID], s.scanOfSchedule(sc)))
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": items, "total": len(items)})
 
@@ -67,11 +95,11 @@ func (s *Server) handleSchedules(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		view := scheduleView{Schedule: *sc, ProjectName: s.projectName(sc.ProjectID), Scan: s.scanOfSchedule(*sc)}
+		view := newScheduleView(*sc, s.projectName(sc.ProjectID), s.scanOfSchedule(*sc))
 		if body.RunNow {
 			// 与 ticker 共用一把调度锁：手动"立即执行"不能和 20s ticker 同时起两轮
 			s.schedMu.Lock()
-			msg := s.runSchedule(*sc)
+			msg := s.runSchedule(*sc, true)
 			s.schedMu.Unlock()
 			if msg != "" {
 				// 计划已经落库但这一轮起不来：留着就是个永远失败/永远不会执行的孤儿。
@@ -122,6 +150,9 @@ func (s *Server) createSchedule(body scheduleRequest) (*ledger.Schedule, error) 
 		enabled = *body.Enabled
 	}
 	name := strings.TrimSpace(body.Name)
+	if n := len([]rune(name)); n > maxNameRunes {
+		return nil, fmt.Errorf("计划名不能超过 %d 个字符（当前 %d）", maxNameRunes, n)
+	}
 	if name == "" {
 		name = "定时重扫"
 	}
@@ -187,7 +218,7 @@ func (s *Server) handleScheduleItem(w http.ResponseWriter, r *http.Request) {
 
 	case action == "run" && r.Method == http.MethodPost:
 		s.schedMu.Lock()
-		msg := s.runSchedule(*sc)
+		msg := s.runSchedule(*sc, true)
 		s.schedMu.Unlock()
 		if msg != "" {
 			writeErr(w, http.StatusBadRequest, msg)
@@ -235,11 +266,15 @@ func (s *Server) projectName(id int64) string {
 // 调用方必须持有 s.schedMu（ticker 与手动触发都走这里），确保同一时刻只有
 // 一个调度动作在跑；函数内部再按最新行做一次"上一轮是否还在跑"的判断，
 // 避免跨进程/跨入口的重复触发。
-func (s *Server) runSchedule(sc ledger.Schedule) string {
+func (s *Server) runSchedule(sc ledger.Schedule, manual bool) string {
 	// 重新读一次：传入的 sc 可能是几秒前的快照，期间可能被停用、改参数或删除
+	enabled := sc.Enabled
 	if fresh, err := s.led.Schedule(sc.ID); err == nil && fresh != nil {
-		if !fresh.Enabled {
-			return "" // 已停用：跳过不算失败
+		enabled = fresh.Enabled
+		// 停用只约束"到点自动跑"：用户点「立即执行」是显式意图，应当照跑，
+		// 否则 UI 只能给出"已触发"的假象（上一轮的 task id 被当成新任务回显）。
+		if !fresh.Enabled && !manual {
+			return ""
 		}
 		if fresh.LastTaskID > 0 && s.mgr.IsRunning(fresh.LastTaskID) {
 			return fmt.Sprintf("计划 #%d 上一轮（任务 #%d）仍在运行，本次跳过", sc.ID, fresh.LastTaskID)
@@ -268,19 +303,44 @@ func (s *Server) runSchedule(sc ledger.Schedule) string {
 		_ = s.led.MarkScheduleRun(sc.ID, 0, s.nextRun(sc, now), "触发失败: "+err.Error())
 		return "计划触发失败: " + err.Error()
 	}
-	_ = s.led.MarkScheduleRun(sc.ID, task.ID, s.nextRun(sc, now), "已触发")
+	nextAt := s.nextRun(sc, now)
+	if !enabled {
+		// 停用状态下手动跑一轮：不推进"下次执行"，避免页面上出现一个不会触发的未来时间
+		nextAt = time.Time{}
+	}
+	_ = s.led.MarkScheduleRun(sc.ID, task.ID, nextAt, "已触发")
 	s.log.Info("计划 #%d %s 触发任务 #%d", sc.ID, sc.Name, task.ID)
 	return ""
 }
 
-// scheduleTaskName 计划触发的任务名：项目·计划名 时间，列表里一眼能认出来
+// scheduleTaskName 计划触发的任务名：项目·计划名 时间，列表里一眼能认出来。
+//
+// 名字必须落在 tasks.Start 的 maxNameRunes 上限内：计划名自身允许 60 字，再拼上
+// 项目名和 12 字时间戳就必然超限，而 Start 对超长任务名是**直接报错**的。
+// v2.3.2 实测：50 字计划名挂项目后，run 返回「任务名不能超过 60 个字符（当前 67）」，
+// 计划从此永远触发不了（next_run_at 照常前进，每轮都失败）。
+//
+// 处理顺序按"对使用者最有信息量"来：完整名字 → 去掉项目前缀 → 截断计划名；
+// 无论哪种，尾部时间戳都完整保留（列表里靠它区分轮次）。
 func (s *Server) scheduleTaskName(sc ledger.Schedule, now time.Time) string {
-	parts := make([]string, 0, 3)
-	if n := s.projectName(sc.ProjectID); n != "" {
-		parts = append(parts, n)
+	suffix := " " + now.Format("01-02 15:04")
+	name := sc.Name
+	if p := s.projectName(sc.ProjectID); p != "" {
+		if full := p + "·" + name + suffix; len([]rune(full)) <= maxNameRunes {
+			return full
+		}
 	}
-	parts = append(parts, sc.Name)
-	return strings.Join(parts, "·") + " " + now.Format("01-02 15:04")
+	if full := name + suffix; len([]rune(full)) <= maxNameRunes {
+		return full
+	}
+	budget := maxNameRunes - len([]rune(suffix))
+	if budget < 1 {
+		budget = 1
+	}
+	if r := []rune(name); len(r) > budget {
+		name = string(r[:budget])
+	}
+	return name + suffix
 }
 
 // nextRun 下一次执行时间 = 现在 + 间隔（固定节奏按触发时刻顺延，不追赶错过的轮次）
@@ -335,6 +395,6 @@ func (s *Server) schedulerTick() {
 		return
 	}
 	for _, sc := range due {
-		s.runSchedule(sc)
+		s.runSchedule(sc, false)
 	}
 }

@@ -19,6 +19,9 @@ import (
 	"Lscan/pkg/portdb"
 )
 
+// maxNameRunes 是任务名 / 计划名 / 项目名的长度上限（与控制台项目表单一致）。
+const maxNameRunes = 60
+
 // ScanRequest 控制台提交的扫描参数。
 //
 // 字段是 CLI flag 的结构化子集：控制台不发明新语义，只把它们拼成 argv 交给
@@ -118,6 +121,10 @@ func (r ScanRequest) Argv() ([]string, error) {
 		args = append(args, "-satt")
 	case mode == "" || mode == "info" || mode == "ifms":
 		// 默认信息收集，无需 flag
+	case mode == "single":
+		// single 是合法模式，但必须给 module；早先把这种情况落进"未知模式"，
+		// 错误信息还会把 single 列进"可用值"，自相矛盾。
+		return nil, errors.New("单插件模式必须填写 module（如 webtitle / poc / ssh）")
 	default:
 		return nil, fmt.Errorf("未知扫描模式: %q（可用 info / attack / single）", r.Mode)
 	}
@@ -136,6 +143,12 @@ func (r ScanRequest) Argv() ([]string, error) {
 	}
 	if err := add("-pockw", r.PocKeyword); err != nil {
 		return nil, err
+	}
+	if r.Threads < 0 {
+		return nil, fmt.Errorf("并发 -t 不能为负（当前 %d）", r.Threads)
+	}
+	if r.Rate < 0 {
+		return nil, fmt.Errorf("速率 -rate 不能为负（当前 %d；0 表示不限速）", r.Rate)
 	}
 	if r.Threads > 0 {
 		args = append(args, "-t", fmt.Sprint(r.Threads))
@@ -180,13 +193,26 @@ func (r ScanRequest) Command() string {
 			continue
 		}
 		b.WriteString(" ")
-		if strings.ContainsAny(a, " ,") {
-			b.WriteString("'" + a + "'")
-			continue
-		}
-		b.WriteString(a)
+		b.WriteString(shellQuote(a))
 	}
 	return b.String()
+}
+
+// shellQuote 把一个参数转成可安全粘贴到 POSIX shell 的形式。
+//
+// 早先只判"含空格/逗号就套单引号"，参数里本来有 ' 时闭合早了一步：
+// 目标串 `10.0.0.1';echo${IFS}PWNED;'` 落库后粘到终端会真的执行 echo——
+// 台账里的命令是给自己复制粘贴用的，拼接必须按 shell 规则转义。
+// 逗号也照旧加引号：那是 r.Targets 的分隔符，加引号可读性更好。
+func shellQuote(s string) string {
+	if s == "" {
+		return "''"
+	}
+	if !strings.ContainsAny(s, " \t\n\"'`$&|;<>()*?[]#~!{}\\,=") {
+		return s
+	}
+	// 单引号里除了 ' 没有别的元字符：把 ' 换成 '\'' 收尾-转义-续引即可。
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
 // ---------------------------------------------------------------- 日志缓冲
@@ -322,14 +348,19 @@ func (m *Manager) Start(req ScanRequest) (*ledger.Task, error) {
 	}
 
 	name := strings.TrimSpace(req.Name)
+	// 显式命名的长度上限与项目名对齐：任务名会铺进列表、抽屉标题和计划自动命名，
+	// 300 个字符能把整张表撑变形。超长直接报错，不静默截断。
+	if n := len([]rune(name)); n > maxNameRunes {
+		return nil, fmt.Errorf("任务名不能超过 %d 个字符（当前 %d）", maxNameRunes, n)
+	}
 	if name == "" {
 		ts := splitTargets(req.Targets)
 		if len(ts) == 0 && strings.TrimSpace(req.URLs) != "" {
 			ts = splitTargets(req.URLs)
 		}
 		name = strings.Join(ts, ",")
-		if r := []rune(name); len(r) > 60 {
-			name = string(r[:60]) + "…"
+		if r := []rune(name); len(r) > maxNameRunes {
+			name = string(r[:maxNameRunes]) + "…"
 		}
 		if name == "" {
 			name = "未命名任务"
@@ -460,7 +491,9 @@ func (m *Manager) execute(ctx context.Context, id int64, argv []string, r *runne
 
 	status, errMsg := ledger.TaskDone, ""
 	switch {
-	case ctx.Err() != nil:
+	case errors.Is(runErr, engine.ErrAborted) || ctx.Err() != nil:
+		// 引擎把"扫描被中止"包成 ErrAborted 返回；控制台这边 ctx 一般先被取消，
+		// 但收尾时机可能晚一拍，所以两个条件都要认，别记成 TaskFailed。
 		status, errMsg = ledger.TaskStopped, "任务被手动停止"
 	case runErr != nil:
 		status, errMsg = ledger.TaskFailed, runErr.Error()

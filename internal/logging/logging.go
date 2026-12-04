@@ -179,14 +179,20 @@ func (l *Logger) Level() Level {
 func now() string { return time.Now().Format("2006.1.2 15:04:05") }
 
 // log 内部统一出口。isResult 为真的日志（命中结果）在 quiet 模式下也输出。
+//
+// ERROR 是"这次为什么失败"的唯一出口：-q 与 -logl 0 都不能把它压掉。
+// 压掉的后果是进程以非 0 退出却一行输出都没有，脚本/agent 侧只能拿到一个
+// 退出码，既没法记日志也没法区分「扫到 0 条」和「参数/环境错了」。
+// 因此这里对 ERROR（含 Fatal）单独放行，其余等级仍按 -logl / -q 过滤。
 func (l *Logger) log(lvl Level, tag string, isResult bool, format string, args ...any) {
 	l.mu.Lock()
-	if lvl > l.level {
+	always := lvl <= LevelError
+	if !always && lvl > l.level {
 		l.mu.Unlock()
 		return
 	}
 	detail := fmt.Sprintf(format, args...)
-	if l.quiet && !isResult {
+	if !always && l.quiet && !isResult {
 		l.mu.Unlock()
 		return
 	}

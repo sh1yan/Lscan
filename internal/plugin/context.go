@@ -106,8 +106,46 @@ func (c *Context) Users() []string {
 	return c.Meta.DefaultUsers
 }
 
+// 用户:密码对（-upf）。非空时爆破引擎只验证这些，不跑笛卡尔积。
+func (c *Context) UserPassPairs() [][2]string {
+	if c.Cfg == nil {
+		return nil
+	}
+	out := make([][2]string, 0, len(c.Cfg.UserPassPairs))
+	out = append(out, c.Cfg.UserPassPairs...)
+	return out
+}
+
+// FixedCredentials 把 -upf 的对转成爆破引擎的 Credential 列表
+func (c *Context) FixedCredentials() []brute.Credential {
+	pairs := c.UserPassPairs()
+	if len(pairs) == 0 {
+		return nil
+	}
+	out := make([]brute.Credential, 0, len(pairs))
+	for _, p := range pairs {
+		out = append(out, brute.Credential{User: p[0], Pass: p[1]})
+	}
+	return out
+}
+
 // Passwords 密码字典
 func (c *Context) Passwords() []string { return c.Cfg.Passwords }
+
+// PassTemplates 含 {user} 占位符的密码模板（按账号实时渲染）
+func (c *Context) PassTemplates() []string { return c.Cfg.PassTemplates }
+
+// Hashes NTLM hash 列表（pass-the-hash）。空表示未配置。
+func (c *Context) Hashes() []string { return c.Cfg.Hashes }
+
+// HasHashAuth 是否配置了 hash 认证
+func (c *Context) HasHashAuth() bool { return len(c.Cfg.Hashes) > 0 }
+
+// SSHKeyPath SSH 私钥文件路径（空表示未配置）
+func (c *Context) SSHKeyPath() string { return c.Cfg.SSHKeyPath }
+
+// Domain 认证域（SMB/LDAP 用）
+func (c *Context) Domain() string { return c.Cfg.Domain }
 
 // DialFunc 返回单参数拨号函数，供内部自持 socket 的第三方库注入
 // （grdp / smb / gosnmp 之类的"打钩子"接口都接收这个签名）。

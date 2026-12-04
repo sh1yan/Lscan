@@ -43,18 +43,40 @@ func bruteProgress(c *plugin.Context, service string) func(int, int) {
 
 // runBrute 统一调用爆破引擎，返回是否命中与命中凭据
 func runBrute(c *plugin.Context, service string, check brute.CheckFunc) brute.Result {
+	// -upf 优先：只验证已知凭据对，不跑字典（避免无谓尝试触发账号锁定）
+	fixed := c.FixedCredentials()
 	users := c.Users()
 	passes := c.Passwords()
-	if len(users) == 0 || len(passes) == 0 {
-		c.Log.Debug("[%s] 账号或密码字典为空，跳过", service)
-		return brute.Result{}
+	tmpl := c.PassTemplates()
+
+	if len(fixed) == 0 {
+		if len(users) == 0 || (len(passes) == 0 && len(tmpl) == 0) {
+			c.Log.Debug("[%s] 账号或密码字典为空，跳过", service)
+			return brute.Result{}
+		}
+		c.Log.Debug("[%s] 开始爆破 %s（账号 %d × 密码 %d%+d，并发 %d）",
+			service, c.Target.Addr(), len(users), len(passes), len(tmpl), c.Threads())
+	} else {
+		c.Log.Debug("[%s] 按 -upf 验证 %d 组已知凭据 %s", service, len(fixed), c.Target.Addr())
 	}
-	c.Log.Debug("[%s] 开始爆破 %s（账号 %d × 密码 %d，并发 %d）",
-		service, c.Target.Addr(), len(users), len(passes), c.Threads())
-	return c.Brute.Run(c.Ctx, users, passes, brute.Options{
-		Threads:  c.Threads(),
-		Progress: bruteProgress(c, service),
+
+	res := c.Brute.Run(c.Ctx, users, passes, brute.Options{
+		Threads:       c.Threads(),
+		Progress:      bruteProgress(c, service),
+		PassTemplates: tmpl,
+		Fixed:         fixed,
 	}, check)
+
+	// 限流/网络错误次数打到日志：命中率低时这两个数字是唯一能解释原因的东西
+	if res.Throttled > 0 {
+		c.Log.Info("[%s] %s 被服务端限流 %d 次（建议降低 -t 并发或用 -rate 限速）",
+			service, c.Target.Addr(), res.Throttled)
+	}
+	if res.NetErrors > 0 && !res.Hit {
+		c.Log.Debug("[%s] %s 网络层失败 %d 次（目标不稳或已被打挂）",
+			service, c.Target.Addr(), res.NetErrors)
+	}
+	return res
 }
 
 // dial 建立到目标的连接
