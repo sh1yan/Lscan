@@ -609,6 +609,48 @@ func (r *runner) snapshotEvidence(rule string) *Evidence {
 	return ev
 }
 
+// selectEvidences 从全部命中证据里挑最多 5 条写进 Outcome。
+//
+// 优先级：带外反连证据（最硬的证据，保持原实现放在首位）→ 最终判定规则
+// 那条证据 → 其余按时间倒序补足。早先直接截前 5 条：像 CVE-2021-3129
+// 这种 5 条前置步骤 + 1 条最终判定的模板，报告里只剩前置请求（可能还是
+// 404/500 的过程响应），真正打出漏洞特征的最后一条反而被截掉了。
+func selectEvidences(all []Evidence, decisiveRule string) []Evidence {
+	const maxEvidence = 5
+	out := make([]Evidence, 0, maxEvidence)
+	if len(all) == 0 {
+		return out
+	}
+	if len(all) <= maxEvidence {
+		return append(out, all...)
+	}
+	used := make(map[int]bool, maxEvidence)
+	add := func(i int) {
+		if len(out) >= maxEvidence || used[i] {
+			return
+		}
+		used[i] = true
+		out = append(out, all[i])
+	}
+	for i := range all {
+		if all[i].Rule == "oob" {
+			add(i)
+		}
+	}
+	if decisiveRule != "" && decisiveRule != "oob" {
+		for i := len(all) - 1; i >= 0; i-- {
+			if all[i].Rule == decisiveRule {
+				add(i)
+				break
+			}
+		}
+	}
+	for i := len(all) - 1; i >= 0 && len(out) < maxEvidence; i-- {
+		add(i)
+	}
+	return out
+}
+
 func toInt(v any) int64 {
 	switch x := v.(type) {
 	case int64:

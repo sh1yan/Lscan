@@ -164,6 +164,18 @@ func TestPickEvidence(t *testing.T) {
 	if ev := pickEvidence(out2); ev == nil || ev.Request != "REQ0" {
 		t.Fatalf("应回落到第一条证据: %+v", ev)
 	}
+	// 带外回连是独立硬证据：即使规则 r0 也命中了，报告也应展示 oob 回连记录，
+	// 而不是把 r0 的 404/500 响应当成“攻击成功”的证据。
+	out3 := &pocengine.Outcome{
+		Rule: "r0",
+		Evidences: []pocengine.Evidence{
+			{Rule: "oob", Request: "oob://http/tok", Response: "oob hit: 10.0.0.9 GET /tok"},
+			{Rule: "r0", Request: "POST /RPC2", Response: "HTTP/1.1 404 Not Found"},
+		},
+	}
+	if ev := pickEvidence(out3); ev == nil || ev.Rule != "oob" || !strings.Contains(ev.Response, "oob hit:") {
+		t.Fatalf("OOB 命中应优先展示回连证据，实际: %+v", ev)
+	}
 }
 
 // emit 组装的结果字段是报告/台账的唯一来源，逐项钉住。

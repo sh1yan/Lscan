@@ -226,11 +226,7 @@ func (e *Engine) RunPoc(ctx context.Context, p *poc.Poc, t Target) *Outcome {
 	// 滞后校验放在收尾：盲打类漏洞的请求往往“先发出去、后回调”，
 	// 规则执行完立刻判定会漏；但只有模板真的用过反连才等，避免拖慢普通模板。
 	r.finalizeOOB(ctx)
-	if len(r.evidences) > 5 {
-		out.Evidences = append([]Evidence(nil), r.evidences[:5]...)
-	} else {
-		out.Evidences = append([]Evidence(nil), r.evidences...)
-	}
+	out.Evidences = selectEvidences(r.evidences, out.Rule)
 	return res
 }
 
@@ -306,6 +302,12 @@ type runner struct {
 	lastResp map[string]any
 	lastReq  map[string]any
 	ruleHits map[string]bool
+	// trustedHits 本次执行中拿到可信证据的规则数（非 404、显式接受 404、OOB）。
+	trustedHits int
+	// neutralHits / neutralRules 记录只在 404 上靠常量 true 过关的前置门：
+	// 它们可以继续参与 && 链，但不能单独把整条模板抬成命中。
+	neutralHits  int
+	neutralRules map[string]bool
 	// evidences 只保留最近几条，避免内存膨胀
 	evidences []Evidence
 
@@ -314,6 +316,9 @@ type runner struct {
 	oobToken string
 	oobUsed  bool
 	oobHit   bool
+	// oobHitRule 记录是哪条规则等到的回连；只有它才能凭 OOB 证据在 404 上命中。
+	currentRule string
+	oobHitRule  string
 }
 
 func (r *runner) debug(format string, args ...any) {
@@ -351,6 +356,7 @@ func (r *runner) init() {
 	r.vars["request"] = requestMap(&netx.RequestSpec{URL: base, Method: "GET"}, nil)
 	r.vars["response"] = responseMap(nil)
 	r.ruleHits = map[string]bool{}
+	r.neutralRules = map[string]bool{}
 
 	// 反连变量要在 set 之前注入：模板的 set 里也可能直接拼 {{oob.URL}}
 	r.initOOB()
@@ -455,6 +461,7 @@ func (r *runner) oobCheck(args []any) (any, error) {
 		return false, nil
 	}
 	r.oobHit = true
+	r.oobHitRule = r.currentRule
 	r.addOOBEvidence(hits[0])
 	return true, nil
 }
@@ -605,9 +612,13 @@ func (r *runner) run(ctx context.Context) *Outcome {
 			return r.out
 		}
 		if mode == "first_match" && matched {
-			r.applyExtractors(r.poc.Extractors)
-			r.out.Hit = true
-			return r.out
+			// 只有拿到可信证据才提前定值为命中。若当前只是 404 上的常量 true
+			// 前置门（neutral），继续跑后面的规则，最后仍由模板级表达式定值。
+			if r.trustedHits > 0 {
+				r.applyExtractors(r.poc.Extractors)
+				r.out.Hit = true
+				return r.out
+			}
 		}
 	}
 
@@ -615,6 +626,7 @@ func (r *runner) run(ctx context.Context) *Outcome {
 	r.applyExtractors(r.poc.Extractors)
 	if strings.TrimSpace(r.poc.Expression) == "" {
 		r.out.Hit = len(r.ruleHits) > 0 && anyTrue(r.ruleHits)
+		r.guardFinalHit()
 		return r.out
 	}
 	prog, err := getProgram(r.poc.Expression)
@@ -633,6 +645,7 @@ func (r *runner) run(ctx context.Context) *Outcome {
 		return r.out
 	}
 	r.out.Hit = b
+	r.guardFinalHit()
 	return r.out
 }
 
@@ -667,7 +680,11 @@ func minInt(a, b int) int {
 }
 
 // runRule 执行单条规则；brute 存在时按组合逐个尝试。
+//
+// 返回的是“有效命中”：404 上的纯正文匹配不算命中；非 404、显式接受 404
+// 或 OOB 回连才计入 trustedHits，常量 true 在 404 上只作为中性前置门。
 func (r *runner) runRule(ctx context.Context, rule poc.Rule) bool {
+	r.currentRule = rule.Key
 	base := cloneRequest(rule.Request)
 	combos := r.bruteCombos(rule.Brute)
 	if len(combos) == 0 {
@@ -676,18 +693,34 @@ func (r *runner) runRule(ctx context.Context, rule poc.Rule) bool {
 		if !r.send(ctx, req) {
 			return false
 		}
-		hit := r.evalRule(rule)
-		if hit {
-			r.addEvidence(rule.Key)
+		if !r.evalRule(rule) {
+			return false
 		}
-		return hit
+		switch r.classifyRuleHit(rule) {
+		case hitTrusted:
+			r.trustedHits++
+			r.applyRuleEffects(rule)
+			r.addEvidence(rule.Key)
+			return true
+		case hitNeutral:
+			r.neutralHits++
+			r.neutralRules[rule.Key] = true
+			r.applyRuleEffects(rule)
+			return true
+		default:
+			r.debug("PoC %s 规则 %s: 404 响应上的命中缺少状态码约束或带外证据，已忽略", r.poc.ID, rule.Key)
+			return false
+		}
 	}
 
 	maxReq := r.eng.opt.BruteMaxRequests
 	sent := 0
 	matched := false
+	trusted := false
+	neutral := false
 	var winner bool
 	var winnerEv *Evidence
+	winnerTrusted := false
 	for _, combo := range combos {
 		if ctx.Err() != nil {
 			break
@@ -705,13 +738,28 @@ func (r *runner) runRule(ctx context.Context, rule poc.Rule) bool {
 			continue
 		}
 		sent++
-		hit := r.evalRule(rule)
-		if hit {
+		if r.evalRule(rule) {
+			kind := r.classifyRuleHit(rule)
+			if kind == hitNone {
+				r.debug("PoC %s 规则 %s: 404 响应上的命中缺少状态码约束或带外证据，已忽略", r.poc.ID, rule.Key)
+				continue
+			}
+			r.applyRuleEffects(rule)
 			matched = true
+			if kind == hitTrusted {
+				trusted = true
+			} else {
+				neutral = true
+			}
 			ev := r.snapshotEvidence(rule.Key)
 			switch rule.Brute.Commit {
 			case "last":
-				winnerEv = ev
+				// 同一规则里可能先命中 404 上的常量门、后命中可信响应；
+				// 报告证据优先保留可信的那次。
+				if kind == hitTrusted || winnerEv == nil {
+					winnerEv = ev
+					winnerTrusted = kind == hitTrusted
+				}
 			case "none":
 				for k := range combo {
 					delete(r.vars, k)
@@ -719,7 +767,11 @@ func (r *runner) runRule(ctx context.Context, rule poc.Rule) bool {
 			default: // winner / first
 				if !winner {
 					winnerEv = ev
+					winnerTrusted = kind == hitTrusted
 					winner = true
+				} else if kind == hitTrusted && !winnerTrusted {
+					winnerEv = ev
+					winnerTrusted = true
 				}
 			}
 			if !rule.Brute.Continue {
@@ -727,7 +779,16 @@ func (r *runner) runRule(ctx context.Context, rule poc.Rule) bool {
 			}
 		}
 	}
-	if matched && winnerEv != nil {
+	if matched {
+		if trusted {
+			r.trustedHits++
+		} else if neutral {
+			r.neutralHits++
+			r.neutralRules[rule.Key] = true
+		}
+	}
+	// 常量 true 在 404 上只是前置门，不作为命中证据写进报告。
+	if matched && trusted && winnerEv != nil && winnerTrusted {
 		r.evidences = append(r.evidences, *winnerEv)
 	}
 	r.out.Requests += sent
@@ -792,7 +853,9 @@ func cloneRequest(in poc.Request) poc.Request {
 	return out
 }
 
-// evalRule 评估规则命中：expressions 为 OR 语义，否则看 expression。
+// evalRule 只做原始布尔求值：expressions 为 OR 语义，否则看 expression。
+// 是否算有效命中（404 证据分级）由 classifyRuleHit 决定，写变量/提取字段
+// 由 applyRuleEffects 在确认有效后执行，避免 404 的正文匹配产生副作用。
 func (r *runner) evalRule(rule poc.Rule) bool {
 	if len(rule.Expressions) > 0 {
 		for _, src := range rule.Expressions {
@@ -810,8 +873,6 @@ func (r *runner) evalRule(rule poc.Rule) bool {
 				continue
 			}
 			if b, ok := v.(bool); ok && b {
-				r.applyOutputs(rule.Output)
-				r.applyExtractors(rule.Extractors)
 				return true
 			}
 		}
@@ -821,8 +882,6 @@ func (r *runner) evalRule(rule poc.Rule) bool {
 	if src == "" {
 		// 没有表达式但用 stop_if_match 的模板：请求成功即视为命中（指纹类写法）
 		if rule.StopIfMatch && r.lastResp != nil {
-			r.applyOutputs(rule.Output)
-			r.applyExtractors(rule.Extractors)
 			return true
 		}
 		return false
@@ -841,10 +900,6 @@ func (r *runner) evalRule(rule poc.Rule) bool {
 	if !ok {
 		r.addErr("规则 %s 表达式结果不是 bool: %s", rule.Key, expr.TypeName(v))
 		return false
-	}
-	if b {
-		r.applyOutputs(rule.Output)
-		r.applyExtractors(rule.Extractors)
 	}
 	return b
 }

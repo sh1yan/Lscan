@@ -246,11 +246,20 @@ func (p *Plugin) emit(c *plugin.Context, target pocengine.Target, out *pocengine
 	})
 }
 
-// pickEvidence 优先选择「最终判定命中那条规则」的证据：
-// 多规则模板（如 r0() && r1()）里，最后命中的才是真正的判定点。
+// pickEvidence 选择最能说明命中的那条证据：
+//   - 带外反连（Rule=="oob"）是独立于目标 HTTP 响应的硬证据，优先展示。
+//     否则 OOB 规则命中时，报告会挑到 r0 的 HTTP 响应（常见是 404/500），
+//     看起来像“404 也被判成功”，真正的回连记录反而没进报告；
+//   - 其次选择「最终判定命中那条规则」的证据：多规则模板
+//     （如 r0() && r1()）里，最后命中的才是真正的判定点。
 func pickEvidence(out *pocengine.Outcome) *pocengine.Evidence {
 	if out == nil || len(out.Evidences) == 0 {
 		return nil
+	}
+	for i := range out.Evidences {
+		if out.Evidences[i].Rule == "oob" {
+			return &out.Evidences[i]
+		}
 	}
 	for i := range out.Evidences {
 		if out.Evidences[i].Rule == out.Rule {
